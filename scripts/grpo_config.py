@@ -110,6 +110,31 @@ for key in GRPO_CONFIG:
 
 GRPO_VENV_TORCHRUN = "/workspace/grpo_py/bin/torchrun"
 
+# Completions sampled per prompt in training. 8 (was 2) gives each prompt's group-relative advantage 8 samples
+# instead of 2, so the reward signal per update is far less noisy. Per-device batch counts completions, so memory
+# and per-step cost stay the same; each step covers fewer distinct prompts. SN56_GRPO_NUM_GENERATIONS overrides it.
+GRPO_NUM_GENERATIONS = int(os.environ.get("SN56_GRPO_NUM_GENERATIONS", "8"))
+# Evaluation keeps 2 completions per prompt, as the validator scores GRPO (GRPO_DEFAULT_NUM_GENERATIONS = 2), and
+# so the existing eval batch sizes (2 / 4) still hold whole prompt groups.
+GRPO_NUM_GENERATIONS_EVAL = 2
+
+
+def fit_generations(batch_size: int, grad_accum: int, gpus: int, num_generations: int) -> tuple:
+    """(batch_size, num_generations) that TRL accepts: the generation batch (batch_size * gpus * grad_accum) must hold
+    whole prompt groups. Lower the batch at most to 3/4 of the planned size to keep num_generations; failing that,
+    halve num_generations (8 -> 4 -> 2) and try again."""
+    batch_size, grad_accum, gpus = max(1, int(batch_size)), max(1, int(grad_accum)), max(1, int(gpus))
+    g = max(2, int(num_generations))
+    floor = max(1, (3 * batch_size) // 4)
+    while g >= 2:
+        b = batch_size
+        while b >= floor and (b * grad_accum * gpus) % g:
+            b -= 1
+        if b >= floor:
+            return b, g
+        g //= 2
+    return batch_size, 2
+
 
 def get_grpo_launcher(use_vllm: bool = True) -> str:
     if use_vllm and os.access(GRPO_VENV_TORCHRUN, os.X_OK):
@@ -224,7 +249,7 @@ def get_run_cmd(config: dict, gpu_nums: int):
     --tf32 True \
     --gradient_checkpointing {gradient_checkpointing} \
     --optim {optimizer} \
-    --use_liger {use_liger} --num_generations {num_generations} --vllm_mode colocate --vllm_gpu_memory_utilization {vllm_gpu_memory_utilization} \
+    --use_liger {use_liger} --num_generations {num_generations} --num_generations_eval {num_generations_eval} --vllm_mode colocate --vllm_gpu_memory_utilization {vllm_gpu_memory_utilization} \
     --disable_fa {disable_fa} \
     --beta {beta} \
     --loss_type bnpo --max_completion_length 256 \
@@ -286,7 +311,8 @@ def get_training_json(train_info: dict) -> dict:
         "gradient_checkpointing": get_gradient_checkpointing(model_name),
         "gradient_accumulation_steps": 4,
         "vllm_gpu_memory_utilization": config.get("vllm_gpu_memory_utilization", 0.4),
-        "num_generations": 2,
+        "num_generations": GRPO_NUM_GENERATIONS,
+        "num_generations_eval": GRPO_NUM_GENERATIONS_EVAL,
         "beta": 0.5,
         "use_vllm": get_use_vllm(model_architecture, model_name, model_path),
         "tensor_parallel": config.get("tensor_parallel", False),
@@ -364,6 +390,14 @@ def get_training_json(train_info: dict) -> dict:
     total_batch_size = run_config["batch_size"] * run_config["gpu_nums"]
     if total_batch_size < 64:
         run_config["gradient_accumulation_steps"] = min(4, int(64 / total_batch_size))
+
+    _planned = (run_config["batch_size"], run_config["num_generations"])
+    run_config["batch_size"], run_config["num_generations"] = fit_generations(
+        run_config["batch_size"], run_config["gradient_accumulation_steps"], get_gpu_count(),
+        run_config["num_generations"])
+    print(f"[sn56][grpo-gen] num_generations={run_config['num_generations']} (eval {run_config['num_generations_eval']}) "
+          f"batch {_planned[0]} -> {run_config['batch_size']} ga={run_config['gradient_accumulation_steps']} "
+          f"gpus={get_gpu_count()}", flush=True)
 
     run_config["eval_batch_size"] = 4
     if run_config["batch_size"] <= 4:
