@@ -48,8 +48,7 @@ PERTURB_AFTER = int(_env_float("SN56_SB_PERTURB_AFTER", 3))
 PRIOR_N = _env_float("SN56_SB_PRIOR_N", 2.0)
 PRIOR_G_N = _env_float("SN56_SB_PRIOR_G_N", 1.0)
 GAIN_WINDOW = int(_env_float("SN56_SB_GAIN_WINDOW", 2))
-# member v3: no shortened from-base tail fill (1/14 accepted in our logs); the time stays for the soup/dev-pass
-TAIL_FILL = bool(int(_env_float("SN56_SB_TAIL_FILL", 0)))
+TAIL_FILL = bool(int(_env_float("SN56_SB_TAIL_FILL", 1)))
 TAIL_SAFETY = _env_float("SN56_SB_TAIL_SAFETY", 1.1)
 TAIL_STOPS = ("time", "quality")
 CONTINUATION = bool(int(_env_float("SN56_SB_CONTINUATION", 1)))
@@ -62,10 +61,6 @@ ACCEPT_ALPHA = _env_float("SN56_SB_ACCEPT_ALPHA", 0.5)
 SHADOW_ALL_TRIALS = bool(int(_env_float("SN56_SB_BAR_SHADOW_ALL", 1)))
 TIE_SEED = bool(int(_env_float("SN56_SB_TIE_SEED", 1)))
 SEED_WHEN_ONE = bool(int(_env_float("SN56_SB_SEED_WHEN_ONE", 1)))
-# member v3: when only a few members fit, a seed member goes before a high-LR member until high LR has been
-# accepted once in this run (Qwen-Math: seed members 18/18 accepted, high-LR 0/6; the 2nd slot swings ~1.7%)
-SEED_FIRST = bool(int(_env_float("SN56_SB_SEED_FIRST", 1)))
-SEED_FIRST_SLOTS = int(_env_float("SN56_SB_SEED_FIRST_SLOTS", 3))
 DLR_INBAND_PRIOR = bool(int(_env_float("SN56_SB_DLR_INBAND_PRIOR", 1)))
 
 REJECT_RESCUE = bool(int(float(release_defaults.raw("SN56_SB_REJECT_RESCUE"))))
@@ -650,18 +645,6 @@ class MemberPlanner(BaseModel):
         self.unpriced_out = []
         return True
 
-    def _seed_first(self, kinds: list, skipped: dict) -> list:
-        if (not SEED_FIRST or self.n_fit is None or int(self.n_fit) > SEED_FIRST_SLOTS
-                or T_SEED not in kinds):
-            return kinds
-        out = []
-        for k in kinds:
-            if base_kind(k) == T_DIV_LR and self._stats(k).accepted == 0:
-                skipped[k] = "seed_first"
-                continue
-            out.append(k)
-        return out or kinds
-
     def choose(self, prices: dict, left: Optional[float], tail: float) -> Choice:
         out = Choice(left=left)
         if self.left_start is None and left is not None:
@@ -718,7 +701,6 @@ class MemberPlanner(BaseModel):
             for k in order:
                 if k not in eligible:
                     out.skipped[k] = "quality"
-            eligible = self._seed_first(eligible, out.skipped)
             eligible = self._apply_cut(eligible, out, out.skipped)
             if not eligible:
                 out.stop = "quality"
@@ -734,7 +716,6 @@ class MemberPlanner(BaseModel):
         for k in order:
             if k not in eligible:
                 out.skipped[k] = "quality"
-        eligible = self._seed_first(eligible, out.skipped)
         eligible = self._apply_cut(eligible, out, out.skipped)
         if not eligible:
             idle = [k for k in order if self.ev(k) >= self.g_idle]

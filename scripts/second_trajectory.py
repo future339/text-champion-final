@@ -2747,9 +2747,7 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
                 decision.t_soup = float(_r0(decision.t_soup))
         log(f"[sn56][traj2] fase de membros: online={_sb_soup['online']} d={_sb_plan.d} "
             f"degraus={_sb_plan.rungs} "
-            f"rotação={_sb_plan.rotation} (a0 {_sb_plan.a0_updates_per_epoch} upd/época) "
-            f"n_fit={_sb_plan.n_fit} seed_first={sb.SEED_FIRST and _sb_plan.n_fit is not None and int(_sb_plan.n_fit) <= sb.SEED_FIRST_SLOTS} "
-            f"tail_fill={sb.TAIL_FILL}")
+            f"rotação={_sb_plan.rotation} (a0 {_sb_plan.a0_updates_per_epoch} upd/época)")
 
     def _sb_tail_decision(ch, cands: dict, prices: dict, extra: float, es_write: float,
                           left: Optional[float], light: bool) -> Optional[dict]:
