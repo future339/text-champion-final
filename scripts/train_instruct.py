@@ -1,7 +1,9 @@
 import os as _os_alloc
-# Fewer fragmented blocks: the caching allocator grows segments instead of needing new contiguous ones.
-# Pure allocator policy, no effect on any computed value. Respect an explicit setting.
-_os_alloc.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+# expandable_segments is OFF by default (as in the king): with variable-length long eval batches it made every
+# evaluation forward ~44% slower (Qwen3-1.7B: 2:17 vs 1:35 for 343 dev batches; 2.6x under load), which cost
+# 300-460 training steps. SN56_ALLOC_EXPANDABLE=1 restores it. An explicit PYTORCH_CUDA_ALLOC_CONF always wins.
+if _os_alloc.environ.get("SN56_ALLOC_EXPANDABLE", "0").strip().lower() in ("1", "true", "yes", "on"):
+    _os_alloc.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 import host_cpu
 import save_guard as sg
 import run_state
