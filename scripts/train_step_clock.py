@@ -10,6 +10,7 @@ from pydantic import BaseModel
 from transformers import TrainerCallback
 
 import a0_cosine
+import big_data
 import rank_agreement
 import release_defaults
 import wsd_a0
@@ -94,7 +95,10 @@ def no_member_fits_gate(remaining_fn: Callable[[], float], planned_steps_fn: Cal
         after = remaining - max(0, planned - int(g)) * t
         member = float(member_ratio) * planned * t + reserve
         ok = bool(planned > 0 and after < member)
-        return ok, {"remaining": round(remaining, 1), "planned": planned, "t_step": round(t, 5),
+        _big = bool(big_data.active() and planned > 0)
+        if _big:
+            ok = True   # big-dataset mode: the main run keeps its planned horizon even when a member would still fit
+        return ok, {"big_data": _big, "remaining": round(remaining, 1), "planned": planned, "t_step": round(t, 5),
                     "after": round(after, 1), "member": round(member, 1),
                     "member_ratio": float(member_ratio), "reserve": float(reserve),
                     "step": int(g),

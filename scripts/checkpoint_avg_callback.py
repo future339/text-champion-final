@@ -41,6 +41,7 @@ import host_snapshot
 import member_pricing as mp
 import planner_clock
 import precise_update
+import big_data
 import packed_fill
 import second_trajectory as traj2
 import stop_to_decay as std
@@ -2063,6 +2064,11 @@ class AdaptiveTrainingCallback(TrainerCallback):
                 print(f"[sn56][stop_rule] relativa falhou ({e})", flush=True)
                 info["rel_why"] = "error"
 
+        if fire and big_data.active():
+            # big-dataset mode: do not end the main run early to buy members; it runs to its horizon and LR decay
+            # (the overfit patience rule is separate and still applies)
+            print(f"[sn56][bigdata] stop rule held at step {int(state.global_step)} (would fire: {why})", flush=True)
+            fire, why = False, "big_data_hold"
         if fire and self.decay_started is not None:
             fire, why = False, ("depth_first_decay" if self.decay_started.get("by") == "depth_first"
                                 else "stop_to_decay_decay")

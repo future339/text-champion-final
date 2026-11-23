@@ -9,6 +9,7 @@ from typing import Callable, Optional
 import torch
 from transformers import Trainer
 
+import big_data
 import precise_update
 import release_defaults
 
@@ -1041,8 +1042,20 @@ def plan_v3(tries: list, world_size: int, n_rows: int, row_tokens: float, total_
     t_thr = secs_of.get((micro_thr, 1), 0.0)
     rows_thr = micro_thr * world_size
     c_thr = _clock_share(epochs_plan, n_rows, rows_thr, t_thr, total_secs, train_util)
+    big = big_data.batch_trigger(n_rows, c_thr)
+    if big:
+        # big dataset: rows per second decide how much of it the run covers, so take the fastest batch that fits
+        # instead of the smallest one within `fr` of the peak (it is also the floor of the later noise cap)
+        fr = 1.0
+        # `tries` arrives already cut to the probe's own 90% pick; the ladder holds every batch that fits in memory
+        tries = [t for t in (ladder or tries) if t.get("fits") and t.get("secs")]
+        secs_of.update({(int(t["micro"]), int(t.get("accum", 1) or 1)): float(t["secs"]) for t in tries})
+        (micro_thr, _, thr_best, _, _), read_thr = choose_rung_read(tries, fr, allow_accum=False, ladder=ladder)
+        t_thr = secs_of.get((micro_thr, 1), 0.0)
+        rows_thr = micro_thr * world_size
+        c_thr = _clock_share(epochs_plan, n_rows, rows_thr, t_thr, total_secs, train_util)
     micro, accum, best_tok_s, best_micro, best_accum = micro_thr, 1, thr_best, micro_thr, 1
-    branch = "data"
+    branch = "big_data" if big else "data"
     if c_thr > cmax:
         (micro, accum, best_tok_s, best_micro, best_accum), read_clock = choose_rung_read(
             tries, fr, allow_accum=True, ladder=ladder)

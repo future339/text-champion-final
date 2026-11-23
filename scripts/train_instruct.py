@@ -42,6 +42,7 @@ import ssm_kernels
 from granite_flce import enable_granite_flce, wants_granite_flce
 from row_weighted_loss import RowWeightedTrainer, row_weight_alpha, row_loss_cap, cap_for_record, make_probe_loss_fn
 import batch_policy
+import big_data
 import clock_hygiene
 from batched_eval import with_batched_eval
 from dev_pass import DEV_PASS_MICRO_BATCH
@@ -712,6 +713,7 @@ def main():
             _bp_tries = [t for t in (_bp_probe.tries if _bp_probe is not None else []) if t.get("fits")
                          and t.get("secs") and int(t.get("micro", 0)) <= _bp_micro_max]
             if _bp_tries:
+                big_data.set_packed(bool(_packed_now))
                 _bp_v3 = batch_policy.plan_v3(
                     _bp_tries, training_args.world_size, _bp_n_rows, _bp_row_tokens,
                     total_secs=float(train_request["hours_to_complete"]) * 3600.0,
@@ -1373,6 +1375,9 @@ def main():
                                           optimal_epochs=float(optimal_epochs),
                                           achievable_steps=int(achievable_steps))
 
+                big_data.decide(n_train=len(train_ds), steps_per_epoch=steps_per_epoch,
+                                t_per_step=float(t_per_step), remaining_secs=float(remaining_secs),
+                                max_epochs=float(optimal_epochs), log=log_info)
                 log_info(
                     f"[sn56][relogio] Epochs {training_args.num_train_epochs} -> {optimal_epochs} "
                     f"(t_per_step={t_per_step:.3f}s, remaining={remaining_secs:.0f}s, "
