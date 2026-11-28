@@ -1,6 +1,7 @@
 
 
 import copy
+import contextlib
 import dataclasses
 import datetime
 import functools
@@ -21,6 +22,9 @@ from transformers import TrainerCallback
 from transformers.optimization import get_scheduler
 
 import async_save
+import branch_members as bm
+import fisher_merge as fm
+import distill_devpass as ddv
 import dev_pass
 import member_tolerance
 import diverse_kinds as dk
@@ -107,10 +111,14 @@ _SB_ONLINE_SNAPS = int(_env_float("SN56_SB_ONLINE_SNAPS", 3))
 _SB_POOL_FALLBACK_1GPU = _env_flag("SN56_SB_POOL_FALLBACK_1GPU", "0")
 T_PERTURB = sb.T_PERTURB
 SEED_PERTURB_BASE = FRESH_SEED_BASE + 500
+T_LAYERS = "t_layers"                      # candidate M8: important-tensors member
+SEED_LAYERS_BASE = FRESH_SEED_BASE + 1800
 _PERTURB = _env_flag("SN56_ST_PERTURB", "0")
 _PERTURB_KAPPA = _env_float("SN56_ST_PERTURB_KAPPA", 0.5)
 _PERTURB_LAMBDA = _env_float("SN56_ST_PERTURB_LAMBDA", 1.0)
-_DK_KINDS = (dk.T_BAG, dk.T_NEFT)
+_DK_KINDS = (dk.T_BAG, dk.T_NEFT, bm.T_BRANCH, T_LAYERS)
+_MULTI_MEMBER_MULT = _env_float("SN56_MULTI_MEMBER_MULT", 1.15)
+_MULTI_TAIL_MULT = _env_float("SN56_MULTI_TAIL_MULT", 1.6)
 
 _EXTRA = _env_flag("SN56_SPARE_EXTRA", "1")
 _SPARE_MIN_FRAC = _env_float("SN56_SPARE_MIN_FRAC", 0.20)
@@ -1567,7 +1575,7 @@ def post_soup_dev_pass(*, plan: "DevfitPlan", trainer2, model2, submission_dir,
                        end_time: str, reserve: float, save_secs: float,
                        eval_secs: Optional[float],
                        log: Callable[[str], None] = print, label: str = "cross_soup",
-                       prepare: Optional[Callable[[], dict]] = None) -> dict:
+                       prepare: Optional[Callable[[], dict]] = None, bank=None) -> dict:
     info = {
         "ran": False, "reason": "", "applied_to": label,
         "shipped": label, "post_soup": True,
@@ -1623,26 +1631,61 @@ def post_soup_dev_pass(*, plan: "DevfitPlan", trainer2, model2, submission_dir,
             log(f"[sn56][devfit] preparo do treinador falhou ({_prep_exc}) — mantendo o soup")
             return info
 
+    _targets = None
+    if bank is not None and len(bank.items) >= 2 and not _multi():
+        # candidate M8.2: teacher targets on the same dev batches, only if the time left still covers the dev pass
+        _cost = 1.3 * (len(bank.items) + 1) * ev
+        # v8.2.1: the a0 dev-pass budget is ~10x too high (MiniCPM5-1B: estimate 131s, the pass trained in 14s): ask
+        # for the pipeline's own floor or ~4 dev evals (one epoch = forward + backward); the dev pass still probes its
+        # pace and aborts (submission intact) if it would overrun the deadline
+        _need = max(floor, 4.0 * ev)
+        if spendable - _cost >= _need:
+            _micro = max(1, int(plan.dev_micro_batch if plan.dev_micro_batch is not None else
+                                (getattr(trainer2.args, "per_device_eval_batch_size", 1) or 1)))
+            try:
+                _targets, info["distill"] = ddv.build_targets(
+                    trainer2, model2, bank, lambda: dev_pass.dev_loader(trainer2, _micro), log=log,
+                    deadline=time.time() + _cost * 1.5)
+            except Exception as exc:
+                _targets = None
+                info["distill"] = {"ran": False, "reason": f"{type(exc).__name__}: {exc}"[:200]}
+                log(f"[sn56][destila] professor falhou ({type(exc).__name__}: {exc}) — dev-pass normal"[:300])
+            try:
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+            remaining = _remaining_secs(end_time) or 0.0
+            spendable = remaining - reserve
+            deadline = time.time() + spendable
+        else:
+            info["distill"] = {"ran": False, "reason": "no_budget"}
+            log(f"[sn56][destila] sem tempo p/ o professor ({spendable - _cost:.0f}s < {_need:.0f}s) — dev-pass normal")
     log(f"[sn56][devfit] pós-soup: {plan.n_dev} amostras de dev, 1 época "
-        f"@ lr={plan.min_lr:.2e}, prazo {spendable:.0f}s")
+        f"@ lr={plan.min_lr:.2e}, prazo {spendable:.0f}s{' (destilado)' if _targets else ''}")
 
     t0 = time.time()
+    _dl_ctx = ddv.DistillLoss(trainer2, _targets) if _targets else contextlib.nullcontext()
     try:
-        res = dev_pass.run_dev_pass(
-            trainer2,
-            submission_dir=submission_dir,
-            min_lr=plan.min_lr,
-            max_grad_norm=plan.max_grad_norm,
-            train_per_device=plan.train_per_device,
-            train_grad_accum=plan.train_grad_accum,
-            local_rank=plan.local_rank, log=log,
-            deadline=deadline, save_secs_est=save_est,
-            **({"overshoot_ok": overshoot_ok} if "overshoot_ok" in info else {}),
-            memory_proof=plan.memory, collective_timeout=plan.collective_timeout,
-            restore_timeout=plan.ddp_timeout,
-            micro_batch=plan.dev_micro_batch,
-        )
-        info.update({k: v for k, v in (res or {}).items()})
+        with _dl_ctx:
+            res = dev_pass.run_dev_pass(
+                trainer2,
+                submission_dir=submission_dir,
+                min_lr=plan.min_lr,
+                max_grad_norm=plan.max_grad_norm,
+                train_per_device=plan.train_per_device,
+                train_grad_accum=plan.train_grad_accum,
+                local_rank=plan.local_rank, log=log,
+                deadline=deadline, save_secs_est=save_est,
+                **({"overshoot_ok": overshoot_ok} if "overshoot_ok" in info else {}),
+                memory_proof=plan.memory, collective_timeout=plan.collective_timeout,
+                restore_timeout=plan.ddp_timeout,
+                micro_batch=plan.dev_micro_batch,
+            )
+            info.update({k: v for k, v in (res or {}).items()})
+        if _targets:
+            info["distill_batches"] = {"soft": _dl_ctx.hits, "fallback": _dl_ctx.misses}
+            log(f"[sn56][destila] dev-pass: {_dl_ctx.hits} lotes com alvo do ensemble, {_dl_ctx.misses} no rótulo")
     except Exception as exc:
         info["reason"] = f"failed:{type(exc).__name__}: {exc}"[:300]
         info["ran"] = False
@@ -1951,6 +1994,26 @@ def member_args(training_args, cand, facts: "Attempt0Facts"):
         eval_micro=int(getattr(args2, "per_device_eval_batch_size", 1) or 1), proof=proof)
     member_guard.apply_shape(args2, v)
     return args2, v
+
+
+@torch.no_grad()
+def _bcast_params_any_device(model) -> None:
+    """Rank 0 -> all ranks, for a model that may still be on the CPU (a freshly built member): NCCL only moves CUDA
+    tensors, so CPU params go through a CUDA buffer one at a time (2-GPU runs failed with "No backend type associated
+    with device type cpu" on the branch start)."""
+    if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
+        return
+    dev = torch.device("cuda", LOCAL_RANK) if torch.cuda.is_available() else None
+    for p in _unwrap_module(model).parameters():
+        if not p.requires_grad:
+            continue
+        if p.data.device.type == "cpu" and dev is not None:
+            t = p.data.to(dev)
+            torch.distributed.broadcast(t, src=0)
+            p.data.copy_(t.to("cpu"))
+            del t
+        else:
+            torch.distributed.broadcast(p.data, src=0)
 
 
 def _unwrap_module(model):
@@ -2484,6 +2547,16 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
                           measured_devpass=(planner_clock.devpass_measured_on()
                                             and not sb.multi_gpu_guard(_dist_world()).on
                                             and sft_objective(trainer)))
+    _ddv_on = bool(ddv.enabled() and _devfit_on and _dist_world() <= 1 and sft_objective(trainer))
+    if _ddv_on:   # candidate M8.2: K members + the soup, one no-grad dev pass each, before the dev pass
+        try:
+            _ddv_ev = float(planner_clock.eval_b1_secs(facts.clock_stats, facts.eval_runtime) or _EVAL_SECS_FALLBACK)
+            _ddv_cost = 1.3 * (ddv.k_max() + 1) * _ddv_ev
+            _tail.devpass_reserve = float(_tail.devpass_reserve) + _ddv_cost
+            log(f"[sn56][destila] reserva extra p/ o professor: {_ddv_cost:.0f}s ({ddv.k_max()}+1 passes de dev)")
+        except Exception as exc:
+            _ddv_on = False
+            log(f"[sn56][destila] sem reserva ({type(exc).__name__}: {exc}); desligado"[:200])
     decision = plan(facts, remaining, reserve=_tail.reserve,
                     devpass_reserve=_tail.devpass_reserve)
     if _mr:
@@ -2506,6 +2579,165 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
             decision.reason = "no_fit+tail_only"
             log(f"[sn56][traj2] nenhum membro completo cabe; cauda: t_seed "
                 f"{_to_info['steps']}/{_to_info['horizon']} passos cabem")
+
+    _br = {"k": 0, "done": False, "first": None}
+    _fm = fm.FisherMerge() if (fm.enabled() and _dist_world() <= 1) else None
+    _fm_info = {"secs": 0.0, "fails": 0}
+    _bank = ddv.MemberBank() if _ddv_on else None
+
+    def _fm_importance(trainer_x, model_x):
+        """Per-tensor dev importance on a loader with the TRAINING micro batch (backward memory as in training)."""
+        import torch.utils.data as _tud
+        _ds = getattr(trainer_x, "eval_dataset", None)
+        if _ds is None:
+            return {}, 0
+        _bs = fm.micro()   # v8.1: small dev micro batch (memory), see fisher_merge.micro
+
+        class _T:   # the trainer, but with a training-sized dev loader
+            def get_eval_dataloader(self_inner):
+                return _tud.DataLoader(_ds, batch_size=_bs, shuffle=False, collate_fn=trainer_x.data_collator)
+
+            def _prepare_inputs(self_inner, b):
+                return trainer_x._prepare_inputs(b)
+
+            def compute_loss(self_inner, m, b):
+                return trainer_x.compute_loss(m, b)
+        return fm.tensor_importance(_T(), model_x)
+
+    _probe_f = os.path.join(os.path.dirname(os.path.abspath(__file__)), "probe_dir.txt")
+    _ens_dir = (os.environ.get("SN56_SAVE_MEMBERS", "").strip()
+                or (open(_probe_f).read().strip() if os.path.exists(_probe_f) else ""))
+    _ens_n = {"n": 0}
+    if _ens_dir:   # probe N0 run: no Fisher merge (not adopted in 7/7 runs; its passes would only cost member time)
+        _fm = None
+        log(f"[sn56][ens] sonda: membros salvos em {_ens_dir}, fusão Fisher desligada")
+
+    def _ens_save(state, name, trainer_x=None):
+        """Probe N0: keep member / soup weights (bf16) + the dev rows on disk for an offline probability-ensemble test.
+        Off unless SN56_SAVE_MEMBERS is set; never raises."""
+        if not _ens_dir or not _is_main() or state is None:
+            return
+        try:
+            os.makedirs(_ens_dir, exist_ok=True)
+            if trainer_x is not None and not os.path.exists(os.path.join(_ens_dir, "dev_rows.pt")):
+                _rows = []
+                for _r in getattr(trainer_x, "eval_dataset", None) or []:
+                    _rows.append({k: list(map(int, _r[k])) for k in ("input_ids", "labels") if k in _r})
+                torch.save(_rows, os.path.join(_ens_dir, "dev_rows.pt"))
+            if _ens_n["n"] >= int(os.environ.get("SN56_SAVE_MEMBERS_MAX", "40")):
+                return
+            _t = time.time()
+            torch.save({k: v.detach().to("cpu", torch.bfloat16) for k, v in state.items()},
+                       os.path.join(_ens_dir, f"{_ens_n['n']:02d}_{name}.pt"))
+            _ens_n["n"] += 1
+            log(f"[sn56][ens] salvo {name} ({time.time() - _t:.0f}s)")
+        except Exception as exc:
+            log(f"[sn56][ens] falhou ao salvar {name}: {type(exc).__name__}: {exc}"[:200])
+    if bm.active():
+        _bsel = bm.select(facts.best_step)
+        log(f"[sn56][ramo] snapshot escolhido: {_bsel} ({bm.STATE.get('kind')}) para best_step={facts.best_step} "
+            f"(passos/época {bm.STATE.get('spe')}; {bm.STATE.get('reason')}; continuação a0: "
+            f"{len(bm.STATE.get('rows') or []) or 'sem registro (' + str(bm.REC.get('why')) + ')'} linhas)")
+
+    def _branch_cand(k: int) -> Optional[Candidate]:
+        if not bm.ready() or k >= bm.n_branches():
+            return None
+        _L = int(facts.best_step or 0)
+        _B = int(bm.STATE["step"])
+        _steps = bm.branch_steps(_L, _B)   # one pass over the branch's rows (all but its shard)
+        if _steps < bm.min_steps():
+            return None
+        _warm, _decay = bm.schedule(_steps, int(facts.horizon_steps or _L), decay_frac=_WSD_DECAY_FRAC,
+                                    min_decay=_WSD_MIN_DECAY_STEPS)
+        _light = bool(decision.loop and _LOOP_EVAL_LIGHT)
+        if _light:
+            _eat = loop_eval_points(_steps, _decay)
+            _nev, _est = len(_eat), max(1, int(_steps // max(1, len(_eat))))
+        else:
+            _est, _nev, _eat = eval_cadence(facts, _steps, decision.t_step_eval_free or None,
+                                            decision.t_eval or None, _decay)
+        _lr = float(bm.STATE.get("lr") or 0.0) or float(facts.learning_rate or 0.0)
+        _pd, _ac = 0, 0
+        _div = bm.batch_div(bm.seed_for(k))
+        if _div > 1:   # v6.3: a half-batch branch, one pass over the same rows (more, smaller steps)
+            _bm0 = int(getattr(training_args, "per_device_train_batch_size", 1) or 1)
+            _ba0 = int(getattr(training_args, "gradient_accumulation_steps", 1) or 1)
+            _rows = max(1, _bm0) * max(1, _ba0)
+            _m2, _a2 = rung_down(_bm0, _ba0, _div)
+            if _m2 * _a2 < _rows:
+                _ratio = _rows / float(_m2 * _a2)
+                _steps = int(math.ceil(_steps * _ratio))
+                _warm, _decay = bm.schedule(_steps, int(math.ceil(float(facts.horizon_steps or _L) * _ratio)),
+                                            decay_frac=_WSD_DECAY_FRAC, min_decay=_WSD_MIN_DECAY_STEPS)
+                if _light:
+                    _eat = loop_eval_points(_steps, _decay)
+                    _nev, _est = len(_eat), max(1, int(_steps // max(1, len(_eat))))
+                else:
+                    _est, _nev, _eat = eval_cadence(facts, _steps, decision.t_step_eval_free or None,
+                                                    decision.t_eval or None, _decay)
+                _lr = _lr * (1.0 / _ratio) ** _DIV_LR_BATCH_EXP
+                _pd, _ac = int(_m2), int(_a2)
+        return Candidate(kind=bm.T_BRANCH, seed=bm.seed_for(k), learning_rate=_lr, max_steps=_steps,
+                         horizon_steps=_steps, warmup_steps=_warm, decay_steps=_decay,
+                         eval_steps=int(_est), n_evals=int(_nev), eval_at=tuple(_eat),
+                         per_device=_pd, accum=_ac)
+
+    def _branch_price(c: Candidate) -> float:
+        _te = float(decision.t_eval or 0.0)
+        _over = soup_overhead_secs(facts, _te) + _te
+        _dv = bm.batch_div(int(c.seed))
+        _done = [r.secs + r.load_secs for r in out.results if r.launched and r.kind == bm.T_BRANCH
+                 and bm.batch_div(int(r.seed)) == _dv]
+        if _done:
+            return sum(_done) / len(_done) + float(decision.t_member_extra or 0.0) + _over
+        _full = [r.secs + r.load_secs for r in out.results if r.launched and r.kind == bm.T_BRANCH
+                 and bm.batch_div(int(r.seed)) == 1]
+        if _full and _dv > 1:
+            return 1.3 * sum(_full) / len(_full) + float(decision.t_member_extra or 0.0) + _over
+        _full = float(decision.t_traj or 0.0)
+        _load = float(decision.t_load_est or 0.0)
+        _L = max(1, int(decision.member_len or facts.best_step or 1))
+        return _load + max(0.0, _full - _load) * float(c.max_steps) / float(_L) + _over
+
+    def _branch_next() -> Optional[Candidate]:
+        if _br["done"] or not bm.ready():
+            return None
+        c = _branch_cand(_br["k"])
+        if c is None:
+            _br["done"] = True
+            if _br["k"] == 0:
+                log(f"[sn56][ramo] sem ramos: best_step={facts.best_step} snapshot={bm.STATE.get('step')}")
+            bm.release()
+            return None
+        price = _branch_price(c)
+        left = _remaining_secs(end_time) or 0.0
+        if _mr:
+            price, left = _r0((float(price), float(left)))
+        tail = decision.t_soup + decision.reserve + decision.devpass_reserve
+        if left < price + tail:
+            _br["done"] = True
+            log(f"[sn56][ramo] fim dos ramos: {_br['k']} lançados, ramo seguinte custa ~{price:.0f}s "
+                f"+ cauda {tail:.0f}s > {left:.0f}s restantes")
+            bm.release()
+            return None
+        _sb_prices[len(decision.candidates)] = float(price)
+        log(f"[sn56][ramo] ramo #{_br['k']}: a partir do passo {bm.STATE['step']} (best {facts.best_step}), "
+            f"({c.max_steps}, aquecimento {c.warmup_steps}, decaimento {c.decay_steps}), lr={c.learning_rate:.2e}, "
+            f"{'RMS' if bm.is_rms(c.seed) else 'média'}, lote "
+            f"{(str(c.per_device) + 'x' + str(c.accum)) if c.per_device else 'a0'}, ~{price:.0f}s")
+        _br["k"] += 1
+        if _br["k"] >= bm.n_branches():
+            _br["done"] = True
+        return c
+
+    if not decision.launch and bm.ready():
+        _bc0 = _branch_cand(0)
+        if _bc0 is not None and (remaining > _branch_price(_bc0) + decision.reserve
+                                 + decision.devpass_reserve + float(decision.t_soup or 0.0)):
+            decision.reason = "branch_only"
+            _br["first"] = "no_full_member_fits"
+            decision.candidates = [_bc0]
+            log(f"[sn56][ramo] nenhum membro completo cabe, mas ramos sim ({_bc0.max_steps} passos)")
 
     if not decision.launch:
         out.reason = decision.reason or "no_fit"
@@ -2644,6 +2876,8 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
         _sb_head = decision.candidates[0]
         _head = [decision.candidates[0]] + [c for c in decision.candidates[1:2] if c.kind == T_LR]
         decision.candidates = list(_head)
+        if bm.ready() and bm.only():
+            decision.candidates = []
         _sb_seed_next = max([c.seed for c in _head if c.kind == T_SEED] + [43]) + 1
         _base_state = getattr(ckpt_avg, "best_state", None) if _is_main() else None
         _info = {"online": False, "reason": "", "need": None, "room": None, "snap_bytes": None,
@@ -2704,6 +2938,20 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
                                 else None)
             _sb_soup["loss"] = float(_r0(float(ckpt_avg.best_loss)) if _mr
                                      else float(ckpt_avg.best_loss))
+            # candidate M: the a0 soup is an average of m0 checkpoints; count it as m0 members, so a branch enters
+            # with weight 1/(m0+1) like one more checkpoint (not 1/2, which let a single branch outweigh them all)
+            if bm.ready():
+                _m0 = max(1, int(getattr(ckpt_avg, "soup_n_members", 1) or 1))
+                if _mr:
+                    _m0 = int(_r0(_m0))
+                if _m0 > 1:
+                    if _is_main() and _sb_acc is not None:
+                        for _t in _sb_acc.values():
+                            _t.mul_(float(_m0))
+                    _sb_soup["n"] = _m0
+                    _sb_base_rec = None
+                    _br["scaled"] = True
+                log(f"[sn56][ramo] soup online: a0 conta como {_m0} membros (peso de um ramo 1/{_m0 + 1})")
         _base_state = None
         _sb_plan = sb.MemberPlanner.build(int(facts.steps_per_epoch or 0), _a0_micro * _a0_accum,
                                           perturb=bool(_PERTURB),
@@ -2794,6 +3042,53 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
                if decision.member_len else facts)
         k_div = sum(int(_sb_plan.issued.get(sb.div_kind(r), 0)) for r in _sb_plan.rungs)
         k_pert = int(_sb_plan.issued.get(T_PERTURB, 0))
+        _ep_epoch = bm.epoch_of(int(facts.best_step or 0), bm.STATE.get("spe"))
+        if (bm.early_perturb() and not _br.get("perturb_issued") and _dist_world() <= 1
+                and _ep_epoch > 1):
+            # candidate M6.5: no early t_perturb after an epoch-2+ main run (MiniCPM5-1B v6.4: -0.0126, rejected, and it
+            # cost a full member: test 0.87140 vs 0.866-0.868 without it)
+            _br["perturb_issued"] = True
+            log(f"[sn56][perturb] t_perturb cedo pulado: melhor passo {facts.best_step} na época {_ep_epoch}")
+        if (bm.early_perturb() and not _br.get("perturb_issued") and _dist_world() <= 1
+                and _a0_soup_state is not None
+                and len([r for r in out.results if r.launched and r.kind != bm.T_BRANCH]) >= 1):
+            # candidate M6.4: one t_perturb right after the first full member (see bm.early_perturb)
+            _br["perturb_issued"] = True
+            _pp = (_perturb_live or (t_traj_est_live + planner_clock.write_secs(facts.clock_stats))) + extra
+            _pl = _remaining_secs(end_time) or 0.0
+            _pt = decision.t_soup + decision.reserve + decision.devpass_reserve
+            if _pl >= _pp + _pt:
+                _pc = dataclasses.replace(_sb_head, kind=T_PERTURB, seed=SEED_PERTURB_BASE + 900,
+                                          learning_rate=float(_family_lr_now))   # M6.5: own seed (v6.4 reused 10500)
+                _pi = len(decision.candidates)
+                _sb_prices[_pi] = float(_pp)
+                _sb_kind_of[_pi] = T_PERTURB
+                _sb_t_issue[_pi] = time.time()
+                log(f"[sn56][perturb] t_perturb cedo (membro completo #2): {_pc.max_steps} passos, ~{_pp:.0f}s")
+                return _pc
+            log(f"[sn56][perturb] t_perturb cedo não cabe ({_pl:.0f}s < {_pp + _pt:.0f}s)")
+        if (bm.early_layers() and _br.get("perturb_issued") and not _br.get("layers_issued")
+                and _dist_world() <= 1 and _a0_soup_state is not None and _ep_epoch <= 1
+                and len([r for r in out.results if r.launched and r.kind != bm.T_BRANCH]) >= 2):
+            # candidate M8: one t_layers right after the early t_perturb
+            _br["layers_issued"] = True
+            _lpp = t_traj_est_live + extra
+            _lpl = _remaining_secs(end_time) or 0.0
+            _lpt = decision.t_soup + decision.reserve + decision.devpass_reserve
+            if int(_sb_head.max_steps or 0) < bm.layers_min_steps():   # v8.2
+                log(f"[sn56][camadas] t_layers pulado: {_sb_head.max_steps} passos < {bm.layers_min_steps()}")
+            elif _lpl >= _lpp + _lpt:
+                _lc = dataclasses.replace(_sb_head, kind=T_LAYERS, seed=SEED_LAYERS_BASE,
+                                          learning_rate=float(_family_lr_now))
+                _li = len(decision.candidates)
+                _sb_prices[_li] = float(_lpp)
+                _sb_kind_of[_li] = T_LAYERS
+                _sb_t_issue[_li] = time.time()
+                log(f"[sn56][camadas] t_layers cedo: {_lc.max_steps} passos, top {bm.layers_frac():.0%} dos pesos, "
+                    f"~{_lpp:.0f}s")
+                return _lc
+            else:
+                log(f"[sn56][camadas] t_layers não cabe ({_lpl:.0f}s < {_lpp + _lpt:.0f}s)")
         cands = {T_SEED: dataclasses.replace(_sb_head, kind=T_SEED, seed=_sb_seed_next,
                                              learning_rate=float(_family_lr_now))}
         prices = {T_SEED: t_traj_est_live + extra}
@@ -2922,17 +3217,46 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
             _sb_cont_idx.add(len(decision.candidates))
         return nxt
 
+    if decision.reason == "branch_only":
+        decision.candidates = []          # the placeholder branch #0 is re-issued by _branch_next (k, price)
+    elif not _sb_on and bm.ready() and bm.only() and decision.candidates:
+        _br["rest"] = list(decision.candidates)
+        decision.candidates = []
     while True:
         if _cand_idx + 1 >= len(decision.candidates):
-            if not _sb_on:
+            # candidate M: the branch members go first; the old generators only get the time left after them
+            _bnx = _branch_next() if bm.ready() else None
+            if (_bnx is None and _br.get("scaled") and not _br.get("collapsed")
+                    and _sb_soup["online"] and int(_sb_soup["n"]) > 1):
+                # v6: the branch phase is over. The a0 group (a0 checkpoints + accepted branches) becomes ONE member
+                # holding their average, so a full member (a new trajectory) enters with weight 1/2, 1/3, ... as in
+                # G2/G2B, not 1/(m0+k+1) (v5 diluted them: MiniCPM5-1B scored 0.88195 against G2's 0.86841)
+                _ng = int(_sb_soup["n"])
+                if _is_main() and _sb_acc is not None:
+                    for _t in _sb_acc.values():
+                        _t.div_(float(_ng))
+                _sb_soup["n"] = 1
+                _sb_base_rec = None
+                _br["collapsed"] = True
+                log(f"[sn56][ramo] fim da fase de ramos: grupo a0 ({_ng} = a0 + {_br['k']} ramos lançados) "
+                    f"vira 1 membro; membros completos entram com peso 1/2, 1/3, ... (soup {_sb_soup['loss']})")
+            if _bnx is not None:
+                decision.candidates.append(_bnx)
+            elif _br["k"] > 0 and (not bm.fallback() or decision.reason == "branch_only"):
+                log(f"[sn56][ramo] fase de membros encerrada após {_br['k']} ramos (sem fallback)")
                 break
-            _nxt = _sb_next()
-            if _nxt is None:
+            elif not _sb_on and _br.get("rest"):
+                decision.candidates.extend(_br.pop("rest"))
+            elif not _sb_on:
                 break
-            decision.candidates.append(_nxt)
+            else:
+                _nxt = _sb_next()
+                if _nxt is None:
+                    break
+                decision.candidates.append(_nxt)
         _cand_idx += 1
         cand = decision.candidates[_cand_idx]
-        if (decision.extra and not _sb_on and not _div_phase
+        if (decision.extra and not _sb_on and not _div_phase and cand.kind != bm.T_BRANCH
                 and len(_running_soup_losses) > _SOUP_PLATEAU_PATIENCE):
             recent = _running_soup_losses[-(_SOUP_PLATEAU_PATIENCE + 1):]
             if all((recent[j] is None) or (recent[j + 1] is None)
@@ -2970,6 +3294,11 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
         _tail_hold = _sb_tail_of.get(_cand_idx, _sb_hold_of.get(
             _cand_idx, decision.t_soup + decision.reserve + decision.devpass_reserve))
         res.tail = _cand_idx in _sb_tail_of
+        if _dist_world() > 1:
+            # candidate M6.2: on multi-GPU the end pick and the dev pass ran over their plan (Llama-3.1-8B: 28 s left,
+            # dev pass skipped; the king got it). Price members and the tail with a safety margin there.
+            _cand_secs = float(_cand_secs) * _MULTI_MEMBER_MULT
+            _tail_hold = float(_tail_hold) * _MULTI_TAIL_MULT
         need = _cand_secs + _tail_hold
         if _r0_flag(left < need):
             res.error = f"no_fit_before_launch(left={left:.0f}s,need={need:.0f}s)"
@@ -3005,6 +3334,21 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
             exc = _load_exc
             res.error = f"model_load:{type(exc).__name__}: {exc}"[:300]
             break
+        if cand.kind == bm.T_BRANCH:
+            _bok = False
+            if _is_main():
+                try:
+                    _bok = bool(bm.load_into(ckpt_avg, model2))
+                except Exception as exc:
+                    log(f"[sn56][ramo] carga do snapshot falhou: {type(exc).__name__}: {exc}"[:300])
+                    _bok = False
+            if _mr:
+                _bok = bool(_r0(_bok))
+            if not _bok:
+                res.error = "branch_snapshot_missing"
+                _br["done"] = True
+                continue
+            _bcast_params_any_device(model2)
         if cand.kind == T_PERTURB:
             _pst = {"ok": False}
             if _is_main():
@@ -3087,6 +3431,44 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
         _train_exc = None
         try:
             trainer2 = trainer_builder(model2, args2)
+            if cand.kind == T_LAYERS:
+                # candidate M8: a0 soup start, noise + training only on the most important tensors, others frozen
+                _t_ly = time.time()
+                _um = _unwrap_module(model2)
+                _named = dict(_um.named_parameters())
+                _base_ly = {n: p_.detach().float().cpu().clone() for n, p_ in _named.items() if p_.requires_grad}
+                ckpt_avg._restore(model2, _a0_soup_state)
+                _imp_ly, _nb_ly = _fm_importance(trainer2, model2)
+                if not _imp_ly:
+                    raise RuntimeError("t_layers: no dev importance")
+                _sel = bm.layer_select(_imp_ly, {n: _named[n].numel() for n in _imp_ly if n in _named},
+                                       ndim={n: _named[n].dim() for n in _imp_ly if n in _named})
+                _gen = torch.Generator(device="cpu").manual_seed(int(cand.seed))
+                with torch.no_grad():
+                    for n, p_ in _named.items():
+                        if n in _sel:
+                            _wa = p_.detach().float().cpu()
+                            _r = float((_wa - _base_ly[n]).pow(2).mean().sqrt()) if n in _base_ly else 0.0
+                            _nz = bm.layers_kappa() * _r * torch.randn(_wa.shape, generator=_gen)
+                            p_.data.copy_((_wa + _nz).to(p_.dtype))
+                        elif p_.requires_grad and p_.dim() >= 2:   # v8.1: 1-D (norms, biases) stay trainable
+                            p_.requires_grad_(False)
+                del _base_ly
+                ckpt_avg.snapshot_extra = frozenset(n for n, p_ in _named.items() if not p_.requires_grad)
+                if hasattr(model2, "enable_input_require_grads"):
+                    model2.enable_input_require_grads()
+                host_snapshot.weights_changed("traj2.layers_init")
+                _n_sel = sum(_named[n].numel() for n in _sel)
+                _n_all = sum(p_.numel() for p_ in _named.values())
+                log(f"[sn56][camadas] {len(_sel)}/{len(_named)} matrizes com ruído+treino ({_n_sel / max(1, _n_all):.0%} "
+                    f"dos pesos), {_nb_ly} lotes dev, {time.time() - _t_ly:.0f}s; topo: "
+                    f"{', '.join(sorted(_sel, key=lambda k: -_imp_ly[k])[:4])}")
+            if cand.kind == bm.T_BRANCH:
+                _bm_prep = bm.apply_trainer(cand, trainer2)
+                log(f"[sn56][ramo] dados do ramo #{_bm_prep['k']}: {_bm_prep['mode']} "
+                    f"{_bm_prep['n_rows']}/{_bm_prep['n_train']} linhas (distintas {_bm_prep.get('n_distinct')}, "
+                    f"continuação a0 {_bm_prep.get('n_cont')}) "
+                    f"({'aplicado' if _bm_prep['applied'] else _bm_prep.get('reason')})")
             if cand.kind in dk.KINDS:
                 _dk_prep = dk.apply_trainer(cand.kind, cand, trainer2)
                 _, _ = _dk_args.model_dump(), _dk_prep.model_dump()
@@ -3109,14 +3491,25 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
             t1 = time.time()
             _train_exc = None
             sg.ship_marker_update(activity=f"member:{cand.kind}#{cand.seed}")
+            import row_weighted_loss as _rwl
+            _rms_member = bool(((cand.kind == T_SEED and int(cand.seed) % 2 == 1)
+                                or (cand.kind == bm.T_BRANCH and bm.is_rms(int(cand.seed))))
+                               and _env_flag("SN56_MEMBER_RMS", "1"))
+            log(f"[sn56][membro-rms] {cand.kind}#{cand.seed}: perda {'RMS L^0.25' if _rms_member else 'média L^0.5'}")
             with member_guard.short_collective_timeout(_ct_secs, _ddp_timeout,
                                                        f"member:{cand.kind}"):
                 try:
+                    _rwl.MEMBER_RMS["on"] = _rms_member
                     trainer2.train()
                 except Exception as exc:
                     if not _mr:
                         raise
                     _train_exc = exc
+                finally:
+                    _rwl.MEMBER_RMS["on"] = False
+                    if cand.kind == T_LAYERS:   # M8: unfreeze (later evals, soups and the dev pass see a whole model)
+                        for p_ in _unwrap_module(model2).parameters():
+                            p_.requires_grad_(True)
                 _agreed_ok = True
                 if _mr:
                     _tv = _train_verdict(_train_exc, float(_ct_secs or _ddp_timeout))
@@ -3203,7 +3596,7 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
                                         and _tl < float(_sb_soup["loss"]) - max(1e-6, _bar_use))
                         _tol_info = None
                         if (not _verdict and _ok and _sb_soup["loss"] is not None and _bar_use == 0.0
-                                and member_tolerance.enabled()):
+                                and member_tolerance.enabled() and not bm.strict_keep()):
                             _tacc, _ttol, _tanc = member_tolerance.decide(
                                 _tl, float(_sb_soup["loss"]), _sb_soup.get("best", _sb_soup["loss"]), _ev_se)
                             _tol_info = (_ttol, _tanc, _ev_se)
@@ -3229,10 +3622,75 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
                                     f"{(f' [tolerância {_tol_info[0]:.5f} sobre melhor {_tol_info[1]:.5f}, se={_tol_info[2]}]' if _tol_info is not None else '')}")
                         except Exception:
                             pass
+                        if _ens_dir:
+                            if _ens_n["n"] == 0:
+                                _ens_save(_a0_soup_state, "a0soup", trainer2)
+                            _ens_save(cb.best_state, f"{cand.kind}_{cand.seed}_{'A' if _verdict else 'R'}"
+                                                     f"_{float(res.best_loss or 0):.5f}", trainer2)
+                        if cand.kind == bm.T_BRANCH and _is_main():
+                            _ps = bm.paired_stats(_sb_inc_rows, _tr_rows)
+                            if _ps is not None:
+                                log(f"[sn56][ramo] coroa (dev, por resposta, n={_ps['n']}): "
+                                    f"melhor>0.01 {_ps['better']}, pior>0.01 {_ps['worse']}, "
+                                    f"taxa {_ps['win_rate']}, gap médio {_ps['mean_gap']:+.5f}, "
+                                    f"|Δ| médio {_ps['mean_abs']:.5f}")
                         if _verdict:
                             _gain = float(_before) - float(_tl)
+                            _fm_ran = False
+                            if (_fm is not None and _is_main() and cand.kind != bm.T_BRANCH
+                                    and cb.best_state is not None and _sb_acc is not None
+                                    and (_remaining_secs(end_time) or 0.0) > (
+                                        decision.t_soup + decision.reserve + decision.devpass_reserve
+                                        + 4.0 * float(decision.t_eval or _EVAL_SECS_FALLBACK))):
+                                # candidate M7: importance of the soup so far (first time) and of this member
+                                _t_fm = time.time()
+                                _fm_ran = True
+                                try:   # v8.1: the member is trained; free its optimizer state + cache first
+                                    if getattr(trainer2, "optimizer", None) is not None:
+                                        dev_pass.release_optimizer_state(trainer2.optimizer)
+                                        trainer2.optimizer = None
+                                        trainer2.lr_scheduler = None
+                                    _collect()
+                                except Exception:
+                                    pass
+                                try:
+                                    if not _fm.units:
+                                        _nb = int(_sb_soup["n"])
+                                        ckpt_avg._load_soup_into_model(model2, _sb_acc, _nb)
+                                        _imp, _nbt = _fm_importance(trainer2, model2)
+                                        if _imp:
+                                            _fm.add({k: v / float(_nb) for k, v in _sb_acc.items()},
+                                                    fm.weights_from(_imp), label=f"soup_n{_nb}")
+                                    ckpt_avg._restore(model2, cb.best_state)
+                                    _imp, _nbt = _fm_importance(trainer2, model2)
+                                    if _imp and _fm.units:
+                                        _fm.add(cb.best_state, fm.weights_from(_imp), label=_pool_src)
+                                    _wv = sorted(fm.weights_from(_imp).values()) if _imp else []
+                                    log(f"[sn56][fisher] unidade #{len(_fm.units)} {_pool_src}: {_nbt} lotes dev, "
+                                        f"peso por tensor min {(_wv[0] if _wv else 0):.2f} / mediana "
+                                        f"{(_wv[len(_wv) // 2] if _wv else 0):.2f} / max {(_wv[-1] if _wv else 0):.2f}, "
+                                        f"{time.time() - _t_fm:.0f}s")
+                                except Exception as exc:
+                                    _fm_info["fails"] += 1
+                                    log(f"[sn56][fisher] importância falhou ({type(exc).__name__}: {exc})"[:300])
+                                    if "out of memory" in str(exc).lower():
+                                        _fm.release()
+                                        _fm = None
+                                        _collect()
+                                _fm_info["secs"] += time.time() - _t_fm
+                            if (_bank is not None and _is_main() and cand.kind != bm.T_BRANCH
+                                    and cb.best_state is not None):
+                                try:
+                                    if _bank.add(cb.best_state, getattr(res, "best_loss", None), _pool_src):
+                                        log(f"[sn56][destila] banco: {_bank.labels()}")
+                                except Exception as exc:
+                                    log(f"[sn56][destila] banco falhou ({type(exc).__name__}: {exc})"[:200])
+                                    _bank = None
                             if _is_main():
                                 ckpt_avg._online_add(model2, _sb_acc, cb.best_state)
+                                if _fm_ran:   # M7: the importance pass left a unit's weights in model2; put the new
+                                    #          soup back (the interim / early ship below write model2 as the soup)
+                                    ckpt_avg._load_soup_into_model(model2, _sb_acc, int(_sb_soup["n"]) + 1)
                             _sb_soup["n"] += 1
                             _sb_soup["loss"] = float(_tl)
                             _sb_soup["best"] = min(float(_tl), float(_sb_soup.get("best", _tl)))
@@ -3599,9 +4057,55 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
             _save_secs = max(0.0, time.time() - _t_save)
             if _mr:
                 _save_secs = _r0(_save_secs)
+            if _ens_dir and _is_main():
+                _ens_save({n: p_ for n, p_ in _unwrap_module(model2).named_parameters()}, "final_soup")
+            if (_fm is not None and _is_main() and len(_fm.units) >= 2 and trainer2 is not None
+                    and (_remaining_secs(end_time) or 0.0) > (
+                        decision.reserve + decision.devpass_reserve
+                        + 3.0 * float(decision.t_eval or _EVAL_SECS_FALLBACK))):
+                # candidate M7: importance-weighted merge of the online-soup units vs the final soup, on dev
+                _t_mg = time.time()
+                try:
+                    ckpt_avg.trainer = trainer2
+                    _d0 = ckpt_avg._eval_synced(model2)
+                    _r0rows = list(getattr(trainer2, "last_eval_rows", None) or [])
+                    ckpt_avg._restore(model2, _fm.merged())
+                    _d1 = ckpt_avg._eval_synced(model2)
+                    _r1rows = list(getattr(trainer2, "last_eval_rows", None) or [])
+                    _adopt, _thr, _se = fm.decide(_d0, _r0rows, _d1, _r1rows)
+                    log(f"[sn56][fisher] fusão ponderada ({len(_fm.units)} unidades: {', '.join(_fm.units)}): dev "
+                        f"{_d1:.5f} vs soup final {_d0:.5f} (limiar {_thr}, se {_se}) -> "
+                        f"{'ADOTADA' if _adopt else 'mantém o soup'}; importância {_fm_info['secs']:.0f}s, "
+                        f"fusão {time.time() - _t_mg:.0f}s")
+                    out.artefacts_meta["fisher_merge"] = {"units": list(_fm.units), "dev_soup": _d0,
+                                                          "dev_merge": _d1, "adopted": bool(_adopt),
+                                                          "threshold": _thr, "se": _se}
+                    if _adopt:
+                        ckpt_avg.best_state = ckpt_avg._snapshot(model2)
+                        ckpt_avg.best_loss = float(_d1)
+                        sg.ship_marker_update(activity="fisher_merge_write")
+                        if dev_pass._save_weights_only(model2, train_request["submission_dir"], log):
+                            sg.ship_marker_update(shipped="fisher_merge", shipped_loss=float(_d1),
+                                                  activity="fisher_merge_written")
+                    else:
+                        ckpt_avg._restore_best(model2)
+                except Exception as exc:
+                    log(f"[sn56][fisher] fusão falhou ({type(exc).__name__}: {exc}), mantém o soup"[:300])
+                    try:
+                        ckpt_avg._restore_best(model2)
+                    except Exception:
+                        pass
+                finally:
+                    _fm.release()
             _calib_ship(model2, ckpt_avg, train_request["submission_dir"], end_time,
                         decision.reserve + decision.devpass_reserve, facts, log, out)
 
+            try:   # candidate M6.2: free cached / unreferenced GPU memory before the dev pass (deepseek-6.7B OOM)
+                _collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
             if trainer2_trained:
                 out.devfit = post_soup_dev_pass(
                     plan=devfit, trainer2=trainer2, model2=model2,
@@ -3609,7 +4113,9 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
                     end_time=end_time, reserve=decision.reserve,
                     save_secs=_save_secs,
                     eval_secs=planner_clock.eval_b1_secs(facts.clock_stats, facts.eval_runtime),
-                    log=log)
+                    log=log, bank=_bank)
+                if _bank is not None:
+                    _bank.release()
             elif not _sw.devfit_untrained:
                 out.devfit = {"ran": False, "reason": "recovered_trainer",
                               "applied_to": "cross_soup", "shipped": "cross_soup",

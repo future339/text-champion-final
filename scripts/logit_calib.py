@@ -17,11 +17,22 @@ import spare_budget as sb
 import release_defaults
 
 _FALSY = ("0", "false", "no", "off")
-GRID = (0.8, 0.85, 0.9, 0.95, 1.05)
+# multiplier on the logits (= 1/T). v8.4: finer near 1 (MiniCPM5-1B soup: dev & test optimum T=1.08 -> 0.926)
+GRID = (0.8, 0.85, 0.9, 0.925, 0.95, 0.975, 1.05)
 REL_FLOOR = 1e-3
 PROBE_T = 0.9
 PROBE_TOL = 1e-2
-NORM_NAMES = ("norm", "ln_f", "final_layernorm", "final_layer_norm", "norm_f", "final_norm")
+NORM_NAMES = ("norm", "ln_f", "final_layernorm", "final_layer_norm", "norm_f", "final_norm",
+              "embedding_norm")   # v8.4: LFM2's final norm (the probe still checks it feeds the head)
+
+
+def se_mult() -> float:
+    """v8.4: keep a temperature only if its dev gain beats SE_MULT x the paired SE (v6.5 used 1x: Llama-1B-Instruct
+    kept t=0.95 on noise and lost on test; its unbiased dev and test optimum is exactly T=1)."""
+    try:
+        return max(0.0, float(os.environ.get("SN56_LOGIT_CALIB_SE", "") or 2.0))
+    except ValueError:
+        return 2.0
 
 
 def enabled() -> bool:
@@ -241,7 +252,7 @@ def decide(dev0: float, rows0: Optional[list], trials: dict) -> tuple:
     tb = min(fin, key=lambda t: fin[t][0])
     dv, rows = fin[tb]
     se = sb.paired_se(rows0, rows)
-    thr = max(REL_FLOOR * abs(dev0), se or 0.0)
+    thr = max(REL_FLOOR * abs(dev0), se_mult() * (se or 0.0))
     if se is None:
         return 1.0, False, "no_paired_se", dv, None, thr
     if dev0 - dv > thr:

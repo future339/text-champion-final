@@ -16,7 +16,8 @@ DEFAULTS = {
     "SN56_MASTER_COMPACT": "0",
     "SN56_DEALCAL": "1",
     "SN56_EVAL_PHASE_DEALIAS": "1",
-    "SN56_LOGIT_CALIB": "0",
+    "SN56_LOGIT_CALIB": "1",   # v8.4: on again with a 2x paired-SE gate and a finer grid (M7 had it off: v6.5's 1x SE
+                               # gate kept a noise temperature on Llama-1B-Instruct; MiniCPM5-1B gained)
     "SN56_COVERAGE_CLOCK": "1",
     "SN56_TOKEN_BUDGET": "1",
     "SN56_LR_ALLDIVERGE_FIX": "1",

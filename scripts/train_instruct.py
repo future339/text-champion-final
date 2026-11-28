@@ -33,6 +33,7 @@ import lr_search
 import model_sanity
 from lr_search import run_lr_search
 import second_trajectory
+import branch_members
 import gc_tools
 import bw_tools
 import rehearsal
@@ -43,6 +44,7 @@ from granite_flce import enable_granite_flce, wants_granite_flce
 from row_weighted_loss import RowWeightedTrainer, row_weight_alpha, row_loss_cap, cap_for_record, make_probe_loss_fn
 import batch_policy
 import big_data
+import big_batch
 import clock_hygiene
 from batched_eval import with_batched_eval
 from dev_pass import DEV_PASS_MICRO_BATCH
@@ -790,6 +792,27 @@ def main():
             _bp_plan.steps_per_epoch = max(1, int(_bp_plan.n_rows) // max(1, _bp_plan.rows))
             if _bp_v3 is not None:
                 _bp_v3.micro, _bp_v3.accum, _bp_v3.rows = _rl_micro, _rl_accum, _bp_plan.rows
+        # candidate G2B: on big-data tasks raise ONLY the accumulation up to a batch floor (micro batch untouched)
+        _bb_ws = max(1, int(training_args.world_size or 1))
+        _bb_n_examples = len(_raw_train_ds) if _raw_train_ds is not None else _bp_n_rows
+        branch_members.set_examples(_bb_n_examples)
+        if branch_members.c_mode(_bb_n_examples):
+            log_info(f"[sn56][modo-C] big data ({_bb_n_examples} exemplos): código do C (sem dev por resposta, ramos, "
+                     f"piso de lote, membros RMS)")
+        _bb_accum, _bb_reason = big_batch.floor_accum(
+            _bb_n_examples, _bp_plan.micro, _bp_plan.accum, _bb_ws, float(_bp_plan.row_tokens),
+            batch_policy.max_accum(), n_rows=int(_bp_plan.n_rows))
+        if _bb_accum != _bp_plan.accum:
+            _bb_rows_before = _bp_plan.rows
+            _bp_plan.accum = _bb_accum
+            _bp_plan.rows = _bp_plan.micro * _bp_plan.accum * _bb_ws
+            _bp_plan.tokens_est = _bp_plan.rows * float(_bp_plan.row_tokens)
+            _bp_plan.steps_per_epoch = max(1, int(_bp_plan.n_rows) // max(1, _bp_plan.rows))
+            if _bp_v3 is not None:
+                _bp_v3.accum, _bp_v3.rows, _bp_v3.tokens_est = _bp_plan.accum, _bp_plan.rows, _bp_plan.tokens_est
+        log_info(f"[sn56][lote-grande] {_bb_reason}: {_bb_n_examples} exemplos ({_bp_n_rows} linhas), "
+                 f"micro={_bp_plan.micro} x accum={_bp_plan.accum} x nós={_bb_ws} = {_bp_plan.rows} linhas "
+                 f"(~{_bp_plan.tokens_est:.0f} tok/passo, piso {big_batch.min_tokens()})")
         training_args.per_device_train_batch_size = _bp_plan.micro
         training_args.gradient_accumulation_steps = _bp_plan.accum
         _bp_lr_before = float(training_args.learning_rate)
@@ -1629,6 +1652,26 @@ def main():
     _a0_mem_cb = member_guard.A0MemoryCallback()
     trainer.add_callback(_a0_mem_cb)
     trainer.add_callback(rank_agreement.RankAgreementCallback("a0"))
+    # candidate M6: big-data tasks run C's code paths (also when the batch-policy block above did not run)
+    try:
+        _cm_n = branch_members.TASK.get("n_examples")
+        if _cm_n is None:
+            _cm_n = len(_raw_train_ds) if _raw_train_ds is not None else None
+    except Exception:
+        _cm_n = None
+    # candidate M6.1: no branches on multi-GPU runs. There the member phase has no online soup: members are all trained
+    # and then picked by an equal-weight greedy soup, which weighs a branch 1/2 against the whole a0 soup and rejected all
+    # four on Qwen2.5-7B (0.44763 vs G2 0.43995), while the branch time cost the full members G2 got. As G2B there.
+    if int(getattr(training_args, "world_size", 1) or 1) > 1 and branch_members.active():
+        os.environ["SN56_BRANCH"] = "0"
+        log_info(f"[sn56][ramo] multi-GPU (world={training_args.world_size}): ramos desligados, membros como G2B")
+    if branch_members.c_mode(_cm_n):
+        log_info(f"[sn56][modo-C] ativo ({_cm_n} exemplos): {', '.join(k + '=' + os.environ.get(k, '') for k in branch_members.C_MODE_KEYS)}")
+    if is_final_run and ckpt_avg is not None:   # candidate M6.2: epoch size for the epoch tie-break (all modes)
+        trainer.add_callback(branch_members.EpochSizeCallback())
+    # candidate M: snapshot of a0 at SN56_BRANCH_AT of its horizon, the shared start of the branch members
+    if branch_members.active() and is_final_run and ckpt_avg is not None:
+        trainer.add_callback(branch_members.SnapshotCallback(ckpt_avg, log=log_info))
     _wsd_info = None
     if ((a0_cosine.enabled() or wsd_a0.enabled())
             and "cosine_with_min_lr" in str(training_args.lr_scheduler_type).lower()):
@@ -1856,6 +1899,8 @@ def main():
         )
     except Exception as _e:
         log_info(f"[sn56][traj2] wiring falhou ({_e})")
+    branch_members.SNAPS.clear()   # candidate M: free any a0 snapshot the member phase did not use
+    branch_members.release()
     _st_mutated = bool(getattr(_st_out, "mutated", False))
     _st_devfit = getattr(_st_out, "devfit", None)
 
@@ -1920,6 +1965,12 @@ def main():
                 log_info(
                     f"[sn56][devfit] {_dev_n} amostras de dev, 1 época @ lr={_min_lr:.2e}"
                 )
+                try:   # candidate M6.2: free cached GPU memory before the dev pass (deepseek-6.7B OOM)
+                    import gc as _gc_dp
+                    _gc_dp.collect()
+                    torch.cuda.empty_cache()
+                except Exception:
+                    pass
                 _dp_res = run_dev_pass(
                     trainer,
                     submission_dir=train_request["submission_dir"],
