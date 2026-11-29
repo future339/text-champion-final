@@ -45,6 +45,7 @@ from row_weighted_loss import RowWeightedTrainer, row_weight_alpha, row_loss_cap
 import batch_policy
 import big_data
 import big_batch
+import half_batch
 import clock_hygiene
 from batched_eval import with_batched_eval
 from dev_pass import DEV_PASS_MICRO_BATCH
@@ -813,6 +814,12 @@ def main():
         log_info(f"[sn56][lote-grande] {_bb_reason}: {_bb_n_examples} exemplos ({_bp_n_rows} linhas), "
                  f"micro={_bp_plan.micro} x accum={_bp_plan.accum} x nós={_bb_ws} = {_bp_plan.rows} linhas "
                  f"(~{_bp_plan.tokens_est:.0f} tok/passo, piso {big_batch.min_tokens()})")
+        # v8.5: half the rows per step on single-GPU, non-big-data tasks (before the LR prior reads tokens_est)
+        _hb_why = "fp32_relaunch_same_plan" if _bp_fp32_relaunch else half_batch.apply(_bp_plan, _bb_ws,
+                                   big_data=bool(branch_members.c_mode(_bb_n_examples) or int(_bb_n_examples) >= big_data.min_rows()),
+                                   v3=_bp_v3)
+        log_info(f"[sn56][meio-lote] {_hb_why}: micro={_bp_plan.micro} x accum={_bp_plan.accum} x nós={_bb_ws} "
+                 f"= {_bp_plan.rows} linhas (passos/época {_bp_plan.steps_per_epoch})")
         training_args.per_device_train_batch_size = _bp_plan.micro
         training_args.gradient_accumulation_steps = _bp_plan.accum
         _bp_lr_before = float(training_args.learning_rate)

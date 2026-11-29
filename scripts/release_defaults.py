@@ -26,6 +26,8 @@ DEFAULTS = {
     "SN56_A0_COSINE": "0",
     "SN56_PHI_RTN_COSINE": "1",
     "SN56_LR_MUP_RMS": "1",
+    "SN56_HALF_BATCH": "1",    # v8.5: half the rows per step on single-GPU non-big-data tasks (11-23 round winner)
+    "SN56_HALF_BATCH_MIN_ROWS": "4",  # v8.6: never halve below 4 rows per step (4 -> 2 lost on Qwen2/RAG)
 }
 
 
