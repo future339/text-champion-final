@@ -40,7 +40,7 @@ DEFAULT_RULE = "carry8"
 DEFAULT_WRITEBACK = release_defaults.DEFAULTS[ENV_WRITEBACK]
 LR_PIN_BY_TASK: dict = {}
 DEFAULT_SEARCH_PRECISE = "1"
-DEFAULT_LR_PIN = 1.0
+DEFAULT_LR_PIN = 1.3  # v8.7: x1.3 on the searched LR (beat x1.0 on 3 of 5 single-GPU tasks, mean +0.0038; x1.45 worse)
 _FP32_MASTER_DEFAULT = (release_defaults.DEFAULTS[ENV_FP32_MASTER].strip().lower()
                         not in ("", "0", "false", "no", "off"))
 FP32_MASTER_PHASES = ("train", "member", "devpass")
