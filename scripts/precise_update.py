@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from torch.optim.adamw import adamw as _adamw
 from transformers import Trainer, TrainerCallback
 
+import cautious_update
 import precise_carry8 as c8
 import phi_rtn_cosine
 import precise_probe as probe
@@ -198,6 +199,17 @@ class Hyper:
     weight_decay: float
 
 
+def _master_update(masters, g32, exp_avgs, exp_avg_sqs, steps, hp) -> None:
+    """The fp32-master AdamW step: the fused torch AdamW, or the cautious variant when SN56_CAUTIOUS is on."""
+    if cautious_update.enabled():
+        cautious_update.step(masters, g32, exp_avgs, exp_avg_sqs, steps, lr=hp.lr, b1=hp.beta1, b2=hp.beta2,
+                             eps=hp.eps, wd=hp.weight_decay)
+        return
+    _adamw(masters, g32, exp_avgs, exp_avg_sqs, [], steps, fused=True, amsgrad=False,
+           beta1=hp.beta1, beta2=hp.beta2, lr=hp.lr, weight_decay=hp.weight_decay,
+           eps=hp.eps, maximize=False)
+
+
 class UpdateRule:
     name = ""
     state_bytes_per_param = 0.0
@@ -251,10 +263,8 @@ class MasterAdamW(UpdateRule):
     def step(self, params, grads, states, hp, prb=None):
         masters = [s["master"] for s in states]
         g32 = [g if g.dtype == torch.float32 else g.to(torch.float32) for g in grads]
-        _adamw(masters, g32, [s["exp_avg"] for s in states], [s["exp_avg_sq"] for s in states],
-               [], [s["step"] for s in states], fused=True, amsgrad=False,
-               beta1=hp.beta1, beta2=hp.beta2, lr=hp.lr, weight_decay=hp.weight_decay,
-               eps=hp.eps, maximize=False)
+        _master_update(masters, g32, [s["exp_avg"] for s in states], [s["exp_avg_sq"] for s in states],
+                       [s["step"] for s in states], hp)
         torch._foreach_copy_(params, masters)
 
     def resync(self, p, state):
@@ -462,10 +472,8 @@ class CompactMasterAdamW(MasterAdamW):
     def step(self, params, grads, states, hp, prb=None):
         masters = [master_from(p, s["r16"]) for p, s in zip(params, states)]
         g32 = [g if g.dtype == torch.float32 else g.to(torch.float32) for g in grads]
-        _adamw(masters, g32, [s["exp_avg"] for s in states], [s["exp_avg_sq"] for s in states],
-               [], [s["step"] for s in states], fused=True, amsgrad=False,
-               beta1=hp.beta1, beta2=hp.beta2, lr=hp.lr, weight_decay=hp.weight_decay,
-               eps=hp.eps, maximize=False)
+        _master_update(masters, g32, [s["exp_avg"] for s in states], [s["exp_avg_sq"] for s in states],
+                       [s["step"] for s in states], hp)
         torch._foreach_copy_(params, masters)
         for p, s, m in zip(params, states, masters):
             r, n = remainder_of(m, p)
@@ -603,6 +611,7 @@ class PreciseAdamW(torch.optim.Optimizer):
             self.rule.step(live, [p.grad for p in live], [self.state[p] for p in live], hp,
                            None)
         self.n_steps += 1
+        cautious_update.STATS.end_step(self.phase)
         return loss
 
     def release_state(self) -> int:

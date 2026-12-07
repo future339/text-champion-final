@@ -44,7 +44,7 @@ import training_paths as train_paths
 from instruct_config import get_training_json as get_instruct_training_json
 from dpo_config import get_training_json as get_dpo_training_json
 from grpo_config import get_training_json as get_grpo_training_json
-from grpo_config import GRPO_VENV_TORCHRUN
+from grpo_config import GRPO_VENV_TORCHRUN, fit_accumulation
 import pathlib
 from transformers import AutoConfig
 import lr_utils
@@ -80,7 +80,8 @@ def run_cmd_with_log(cmd: str, log_file_path: str, env_vars: dict = None):
 
 
 def replace_args_in_cmd(cmd: str, arg_name: str, arg_value: str):
-    match = re.search(f"(?P<p>--{arg_name}(\s+)([^\s]+))(\s+)", cmd)
+    # (\s+|$): the flag may close the command, as --use_vllm closes every GRPO command
+    match = re.search(rf"(?P<p>--{arg_name}(\s+)([^\s]+))(\s+|$)", cmd)
     if match:
         left_index = match.start("p")
         right_index = match.end("p")
@@ -90,7 +91,7 @@ def replace_args_in_cmd(cmd: str, arg_name: str, arg_value: str):
 
 
 def extract_value_from_cmd(cmd: str, arg_name: str):
-    match = re.search(f"(?P<p>--{arg_name}(\s+)(?P<value>[^\s]+))(\s+)", cmd)
+    match = re.search(rf"(?P<p>--{arg_name}(\s+)(?P<value>[^\s]+))(\s+|$)", cmd)
     if match:
         return match.group("value")
     else:
@@ -217,6 +218,23 @@ def grpo_main_env_without_vllm(train_cmd: str) -> str:
     return train_cmd.replace(GRPO_VENV_TORCHRUN, "torchrun", 1)
 
 
+def grpo_keep_whole_groups(train_cmd: str) -> str:
+    """After the out-of-memory retry halves a GRPO batch: raise --gradient_accumulation_steps by the least that keeps
+    the generation batch (batch * processes * accumulation) whole prompt groups of --num_generations. TRL 1.10 refuses
+    anything else at GRPOConfig, so every later attempt failed the same way and the task shipped base model + noise."""
+    batch = int(extract_value_from_cmd(train_cmd, "per_device_train_batch_size"))
+    accum = int(extract_value_from_cmd(train_cmd, "gradient_accumulation_steps"))
+    gens = int(extract_value_from_cmd(train_cmd, "num_generations"))
+    nproc = re.search(r"--nproc_per_node[=\s]\s*(\d+)", train_cmd)
+    procs = int(nproc.group(1)) if nproc else 1  # unknown: whole groups on each process is the stricter rule
+    new_accum = fit_accumulation(batch, accum, procs, gens)
+    if new_accum == accum:
+        return train_cmd
+    print(f"[sn56][grpo-oom] batch {batch} x {procs} gpu x accumulation {accum} is not whole groups of {gens}: "
+          f"accumulation -> {new_accum}", flush=True)
+    return replace_args_in_cmd(train_cmd, "gradient_accumulation_steps", str(new_accum))
+
+
 _FP32_OOM_FIX_ENV = "SN56_FP32_OOM_FIX"
 _FP32_OOM_RELAUNCH_ENV = "SN56_FP32_OOM_RELAUNCH"
 
@@ -278,6 +296,8 @@ def run_training(
                             "per_device_train_batch_size",
                             str(new_batch_size),
                         )
+                        if task_type == TaskType.GRPOTASK.value:
+                            train_cmd = grpo_keep_whole_groups(train_cmd)
                     else:
                         request_path = extract_value_from_cmd(train_cmd, "request_path")
                         _did_reduce_maxlen = False
