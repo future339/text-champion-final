@@ -256,7 +256,28 @@ def right_pad_collator(base):
     return c
 
 
-def _row_terms(logits: torch.Tensor, labels: torch.Tensor, position_ids, attention_mask):
+def macro_dev_on() -> bool:
+    """Candidate G2: publish the validator's metric as eval_loss.
+
+    The validator scores an Instruct model by the plain mean over test answers of each answer's token-mean loss. On packed
+    dev rows the old eval_loss was the mean over packed BLOCKS of each block's token-mean, so a short answer next to long
+    ones barely counted, and every soup / member / best-checkpoint decision followed that metric. With this switch on,
+    eval_loss is the per-answer mean (the eval_dev_macro value), eval_loss_packed keeps the old value, and last_eval_rows
+    (the per-row losses behind the paired standard error of the member tolerance) holds one value per answer.
+    Switch: SN56_MACRO_DEV (default on)."""
+    return os.environ.get("SN56_MACRO_DEV", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _example_means(nll: torch.Tensor, seg: torch.Tensor) -> torch.Tensor:
+    """Token-mean loss of each answer (segment) in one packed row, in segment order."""
+    _, inv = torch.unique(seg, return_inverse=True)
+    n = int(inv.max().item()) + 1 if inv.numel() else 0
+    s = torch.zeros(n, dtype=nll.dtype, device=nll.device).index_add(0, inv, nll)
+    c = torch.zeros(n, dtype=nll.dtype, device=nll.device).index_add(0, inv, torch.ones_like(nll))
+    return s / c
+
+
+def _row_terms(logits: torch.Tensor, labels: torch.Tensor, position_ids, attention_mask, collect=None):
     B = labels.shape[0]
     tgt = shifted_targets(labels)
     seg_all = segment_ids(labels, position_ids, attention_mask)
@@ -274,6 +295,8 @@ def _row_terms(logits: torch.Tensor, labels: torch.Tensor, position_ids, attenti
         n_tok[b] = idx.numel()
         seg = seg_all[b].index_select(0, idx)
         terms = reduce_rows(nll, seg, NO_CAP)
+        if collect is not None:
+            collect.append(_example_means(nll, seg).detach().cpu())
         ok = short_rows_correct(lg, t, seg)
         ex += torch.stack([terms.tok_sum.to(torch.float64), terms.n_tok.to(torch.float64),
                            terms.row_mean_sum.to(torch.float64), terms.n_rows.to(torch.float64),
@@ -408,20 +431,23 @@ class BatchedEvalMixin:
                 self._evb_collator, description="Evaluation")
         return self._prepare_inputs(self._evb_collate([ds[i] for i in idx]))
 
-    def _evb_forward_terms(self, model, inputs: dict):
+    def _evb_forward_terms(self, model, inputs: dict, collect=None):
         fwd = {k: v for k, v in inputs.items() if k != "labels"}
         with torch.no_grad(), self.compute_loss_context_manager():
             out = model(**fwd)
         logits = out.logits if hasattr(out, "logits") else out[0]
         res = _row_terms(logits, inputs["labels"], inputs.get("position_ids"),
-                         inputs.get("attention_mask"))
+                         inputs.get("attention_mask"), collect=collect)
         del out, logits
         return res
 
-    def _evb_terms_oom_safe(self, model, inputs: dict):
+    def _evb_terms_oom_safe(self, model, inputs: dict, collect=None):
+        mark = len(collect) if collect is not None else 0
         try:
-            return self._evb_forward_terms(model, inputs)
+            return self._evb_forward_terms(model, inputs, collect=collect)
         except torch.cuda.OutOfMemoryError:
+            if collect is not None:
+                del collect[mark:]  # drop a partial batch: the halves below collect it again
             n = _bs(inputs)
             if n <= 1:
                 raise
@@ -433,8 +459,8 @@ class BatchedEvalMixin:
             if self._evb_tot is not None:
                 self._evb_tot.n_oom_splits += 1
             h = n // 2
-            a = self._evb_terms_oom_safe(model, _trim(_split(inputs, 0, h)))
-            b = self._evb_terms_oom_safe(model, _trim(_split(inputs, h, n)))
+            a = self._evb_terms_oom_safe(model, _trim(_split(inputs, 0, h)), collect=collect)
+            b = self._evb_terms_oom_safe(model, _trim(_split(inputs, h, n)), collect=collect)
             return torch.cat([a[0], b[0]]), torch.cat([a[1], b[1]]), a[2] + b[2]
 
     def _evb_canary(self, model, ds, lengths, plan: EvalBatchPlan) -> None:
@@ -587,7 +613,7 @@ class BatchedEvalMixin:
         if not (self._evb_now and prediction_loss_only and "labels" in inputs):
             return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)
         inputs = self._prepare_inputs(inputs)
-        row_mean, _, ex = self._evb_terms_oom_safe(model, inputs)
+        row_mean, _, ex = self._evb_terms_oom_safe(model, inputs, collect=getattr(self, "_evb_exrows", None))
         tot = self._evb_tot
         ok = ~torch.isnan(row_mean)
         vals = torch.stack([row_mean[ok].sum(), ok.sum().to(torch.float64),
@@ -608,6 +634,7 @@ class BatchedEvalMixin:
         self._evb_acc = None
         self._evb_ex = None
         self._evb_rows = [] if self._evb_now else None
+        self._evb_exrows = [] if (self._evb_now and macro_dev_on()) else None
         self.last_eval_rows = None
         try:
             return super().evaluate(*args, **kwargs)
@@ -626,11 +653,16 @@ class BatchedEvalMixin:
         (tot.tok_sum, n_tok, tot.ex_mean_sum, n_ex, n_short, tot.short_mean_sum, short_ok) = ex
         tot.n_tok, tot.n_ex, tot.n_short, tot.short_ok = int(n_tok), int(n_ex), int(n_short), int(short_ok)
         metrics = output.metrics
-        self.last_eval_rows = _rows_list(self._evb_rows)
+        exrows = getattr(self, "_evb_exrows", None)
+        self._evb_exrows = None
+        use_macro = exrows is not None and tot.n_ex > 0
+        self.last_eval_rows = _rows_list(exrows) if use_macro else _rows_list(self._evb_rows)
         self._evb_rows = None
         if tot.n_rows > 0 and isinstance(metrics, dict):
             hf = metrics.get(f"{prefix}_loss")
-            metrics[f"{prefix}_loss"] = tot.row_mean_sum / tot.n_rows
+            packed = tot.row_mean_sum / tot.n_rows
+            metrics[f"{prefix}_loss"] = (tot.ex_mean_sum / tot.n_ex) if use_macro else packed
+            metrics[f"{prefix}_loss_packed"] = packed
             if hf is not None:
                 metrics[f"{prefix}_loss_hf_batched"] = hf
             summary = DevSummary(

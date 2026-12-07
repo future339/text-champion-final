@@ -262,7 +262,8 @@ class AdaptiveTrainingCallback(TrainerCallback):
     def _snapshot(self, model, *, step: Optional[int] = None,
                   consumer: str = "ckpt_avg") -> dict[str, torch.Tensor]:
         unwrapped = self._unwrap(model)
-        named = [(n, p) for n, p in unwrapped.named_parameters() if p.requires_grad]
+        _extra = getattr(self, "snapshot_extra", ()) or ()   # candidate M8: frozen params of a t_layers member
+        named = [(n, p) for n, p in unwrapped.named_parameters() if p.requires_grad or n in _extra]
         params = {n: p.data for n, p in named}
         if precise_update.soup_fp32():
             hi = precise_update.high_precision(unwrapped)
@@ -2143,6 +2144,11 @@ class AdaptiveTrainingCallback(TrainerCallback):
             return
 
         if self.averaging_mode == "ram" and self.trainer is not None:
+            try:   # candidate M6.2: an epoch-2 best that only ties the epoch-1 one rolls back to epoch 1
+                import branch_members as _bm
+                _bm.epoch_tiebreak(self, _bm.STATE.get("spe"), log=lambda m: print(m, flush=True))
+            except Exception as e:
+                print(f"[sn56][epoca] desempate falhou ({e})", flush=True)
             try:
                 self._greedy_soup(model)
             except Exception as e:

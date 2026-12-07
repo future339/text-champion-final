@@ -17,6 +17,12 @@ ENV_CAP = "SN56_ROW_LOSS_CAP"
 ENV_CHUNK = "SN56_ROW_LOSS_CHUNK"
 DEFAULT_ALPHA = 0.25
 LEN_POW = 0.5  # row weight = answer_len ** LEN_POW (1 = every token, 0 = every row)
+# In-budget ensemble: while MEMBER_RMS["on"] is set (some soup members only, see second_trajectory) the row term is
+# the RMS of the answer's token losses with weight answer_len ** RMS_POW, as candidate A. Main run, dev-pass and every
+# evaluation keep the plain mean; the soup keeps an RMS member only if the dev score (plain per-answer mean) improves.
+MEMBER_RMS = {"on": False}
+RMS_POW = 0.25
+RMS_EPS = 1e-8
 DEFAULT_CAP = 30.0
 NO_CAP = float("inf")
 DEFAULT_CHUNK = 2048
@@ -124,7 +130,7 @@ def row_weights(row_cnt: torch.Tensor, cap: float) -> torch.Tensor:
     w = row_cnt.to(torch.float64)
     if cap == NO_CAP:
         return torch.ones_like(w)
-    return w.clamp_min(1.0) ** LEN_POW
+    return w.clamp_min(1.0) ** (RMS_POW if MEMBER_RMS["on"] else LEN_POW)
 
 
 def window_row_weight(batch: dict, cap: float) -> float:
@@ -203,13 +209,16 @@ def reduce_rows(nll: torch.Tensor, seg: torch.Tensor, cap: float = NO_CAP) -> Ro
         0, inv, torch.ones_like(inv))
     row_mean = row_sum / row_cnt.to(nll.dtype)
     if cap == NO_CAP:
-        n_eff = row_cnt.to(nll.dtype)
+        row_terms = row_mean
+    elif MEMBER_RMS["on"]:
+        row_sq = torch.zeros(n_rows, dtype=nll.dtype, device=device).index_add(0, inv, nll * nll)
+        row_terms = torch.sqrt(row_sq / row_cnt.to(nll.dtype) + RMS_EPS) * (row_cnt.to(nll.dtype).clamp_min(1.0) ** RMS_POW)
     else:
-        n_eff = row_cnt.to(nll.dtype).clamp_min(1.0) ** (1.0 - LEN_POW)
+        row_terms = row_sum / row_cnt.to(nll.dtype).clamp_min(1.0) ** (1.0 - LEN_POW)
     short = row_cnt <= SHORT_ROW_TOKENS
     return RowTerms(
         tok_sum=nll.sum(),
-        row_mean_sum=(row_sum / n_eff).sum(),
+        row_mean_sum=row_terms.sum(),
         n_tok=torch.tensor(nll.numel(), dtype=torch.long, device=device),
         n_rows=torch.tensor(n_rows, dtype=torch.long, device=device),
         n_short=short.sum(),
@@ -700,6 +709,12 @@ class RowWeightedLossMixin:
                 for k, v in summary.model_dump().items():
                     if v is not None:
                         metrics[f"{prefix}_{k}"] = v
+                # Candidate G2 on the path without batched eval (multi-GPU): publish the per-answer mean as eval_loss,
+                # like batched_eval does on one GPU. dev was all-reduced above, so every rank sees the same value.
+                if (os.environ.get("SN56_MACRO_DEV", "1").strip().lower() not in ("0", "false", "no", "off")
+                        and f"{prefix}_loss" in metrics and f"{prefix}_loss_packed" not in metrics):
+                    metrics[f"{prefix}_loss_packed"] = metrics[f"{prefix}_loss"]
+                    metrics[f"{prefix}_loss"] = row_sum / n_rows
         except Exception:
             pass
         self._rw_dev = None

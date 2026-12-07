@@ -136,6 +136,17 @@ def fit_generations(batch_size: int, grad_accum: int, gpus: int, num_generations
     return batch_size, 2
 
 
+def fit_accumulation(batch_size: int, grad_accum: int, gpus: int, num_generations: int) -> int:
+    """Smallest gradient accumulation >= grad_accum whose generation batch (batch_size * gpus * grad_accum) holds
+    whole prompt groups, which TRL checks. The out-of-memory retry halves the batch, and that alone breaks the rule:
+    40 -> 20 with 8 generations on one GPU, any odd batch with 2. Where the halved batch still fits, nothing changes."""
+    batch_size, gpus, g = max(1, int(batch_size)), max(1, int(gpus)), max(1, int(num_generations))
+    grad_accum = max(1, int(grad_accum))
+    while (batch_size * gpus * grad_accum) % g:
+        grad_accum += 1
+    return grad_accum
+
+
 def get_grpo_launcher(use_vllm: bool = True) -> str:
     if use_vllm and os.access(GRPO_VENV_TORCHRUN, os.X_OK):
         return GRPO_VENV_TORCHRUN
