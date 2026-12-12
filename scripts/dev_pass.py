@@ -403,6 +403,31 @@ def _agree_max(value, device):
 
 DEV_PASS_MICRO_BATCH = 1
 
+DEVFIT_WORSEN_RATIO = 1.25
+DEVFIT_WORSEN_MIN_NATS = 1.0
+
+
+def devfit_verdict(trace) -> tuple:
+    vals = []
+    try:
+        if trace:
+            if all(torch.is_tensor(x) for x in trace):
+                vals = [float(v) for v in torch.stack([x.reshape(()) for x in trace]).float().cpu().tolist()]
+            else:
+                vals = [float(x) for x in trace]
+    except Exception:
+        return True, "trace_unreadable"
+    if not vals:
+        return True, "no_trace"
+    if any(not math.isfinite(v) for v in vals):
+        return False, "nonfinite_loss"
+    q = max(1, len(vals) // 4)
+    first = sum(vals[:q]) / q
+    last = sum(vals[-q:]) / q
+    if last - first > DEVFIT_WORSEN_MIN_NATS and last > DEVFIT_WORSEN_RATIO * first:
+        return False, f"diverged first_q={first:.4f} last_q={last:.4f}"
+    return True, "ok"
+
 
 def dev_loader(trainer, micro_batch: int):
     stock = getattr(trainer, "stock_eval_dataloader", None)
@@ -666,6 +691,14 @@ def run_dev_pass(
 
     log(f"[sn56][devfit] {steps_in_epoch} micro / {n_opt} opt-steps sobre dev "
         f"@ lr={min_lr:.2e} (lote efetivo ~{eff}, igual ao treino)")
+
+    _ok, _why = devfit_verdict(result.get("loss_trace"))
+    if _agree_max(0.0 if _ok else 1.0, device) > 0.5:
+        log(f"[sn56][devfit] REJEITADO ({_why if not _ok else 'outro rank divergiu'}) — "
+            f"submissão pré-devfit mantida")
+        if torch.distributed.is_initialized():
+            torch.distributed.barrier()
+        return _done("diverged")
 
     saved = True
     if is_main_process(local_rank):

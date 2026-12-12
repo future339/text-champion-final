@@ -4,6 +4,7 @@ import torch.nn.functional as F
 import transformers
 from transformers import Trainer
 
+from row_weighted_loss import IGNORE_INDEX, NO_CAP, nll_from_logits, reduce_rows, segment_ids, shifted_targets
 from utility import log_info
 
 
@@ -40,6 +41,9 @@ class KLRegularizedTrainer(Trainer):
         self.use_lora_base = use_lora_base
         self._kl_logged = False
         self.model_accepts_loss_kwargs = False
+        self._kl_eval = None
+        self._kl_eval_fail = False
+        self._kl_select_logged = False
 
     def _kl_active(self) -> bool:
         return bool(self.kl_coef) and (self.use_lora_base or self.base_model is not None)
@@ -88,6 +92,7 @@ class KLRegularizedTrainer(Trainer):
         if aux_loss is not None:
             ce_loss = ce_loss + getattr(self.model.config, "router_aux_loss_coef", 0.0) * aux_loss
 
+        kl_tok = None
         if self._kl_active():
             mask = labels != -100
             if mask.any():
@@ -99,6 +104,7 @@ class KLRegularizedTrainer(Trainer):
                 base_log_probs = F.log_softmax(sel_base, dim=-1)
                 kl_per_token = (ft_log_probs.exp() * (ft_log_probs - base_log_probs)).sum(dim=-1)
                 kl = kl_per_token.mean()
+                kl_tok = kl_per_token
             else:
                 kl = logits.new_zeros(())
 
@@ -113,4 +119,65 @@ class KLRegularizedTrainer(Trainer):
         else:
             loss = ce_loss
 
+        if not model.training:
+            self._kl_eval_add(logits, labels, position_ids, attention_mask, kl_tok)
+
         return (loss, outputs) if return_outputs else loss
+
+    def _kl_eval_add(self, logits, labels, position_ids, attention_mask, kl_tok):
+        # Validator terms for one dev batch: per-row token-mean CE (rows split on position_ids),
+        # and the KL summed over the same unshifted label mask it pools across the whole set.
+        try:
+            with torch.no_grad():
+                tgt = shifted_targets(labels)
+                seg = segment_ids(labels, position_ids, attention_mask)
+                idx = (tgt != IGNORE_INDEX).reshape(-1).nonzero(as_tuple=True)[0]
+                lg = logits.reshape(-1, logits.shape[-1]).index_select(0, idx)
+                terms = reduce_rows(nll_from_logits(lg, tgt.reshape(-1)[idx]), seg.reshape(-1)[idx], NO_CAP)
+                dev = terms.row_mean_sum.device
+                if kl_tok is not None:
+                    kl_sum = kl_tok.detach().to(torch.float64).sum()
+                    kl_n = torch.tensor(float(kl_tok.numel()), dtype=torch.float64, device=dev)
+                else:
+                    kl_sum = torch.zeros((), dtype=torch.float64, device=dev)
+                    kl_n = torch.zeros((), dtype=torch.float64, device=dev)
+                vec = torch.stack([terms.row_mean_sum.to(torch.float64), terms.n_rows.to(torch.float64),
+                                   kl_sum.to(dev), kl_n])
+                self._kl_eval = vec if self._kl_eval is None else self._kl_eval + vec.to(self._kl_eval.device)
+        except Exception:
+            self._kl_eval_fail = True
+
+    def evaluation_loop(self, *args, **kwargs):
+        self._kl_eval, self._kl_eval_fail = None, False
+        output = super().evaluation_loop(*args, **kwargs)
+        prefix = kwargs.get("metric_key_prefix", args[4] if len(args) > 4 else "eval")
+        try:
+            device = self.args.device
+            acc = self._kl_eval if self._kl_eval is not None else torch.zeros(4, dtype=torch.float64, device=device)
+            fail = torch.tensor([1.0 if self._kl_eval_fail else 0.0], dtype=torch.float64, device=device)
+            vec = torch.cat([acc.to(device), fail])
+            if torch.distributed.is_available() and torch.distributed.is_initialized() \
+                    and torch.distributed.get_world_size() > 1:
+                torch.distributed.all_reduce(vec)
+            row_sum, n_rows, kl_sum, kl_n, n_fail = vec.tolist()
+            metrics = output.metrics
+            if n_rows > 0 and n_fail == 0 and isinstance(metrics, dict):
+                ce = row_sum / n_rows
+                block = metrics.get(f"{prefix}_loss")
+                if block is not None:
+                    metrics[f"{prefix}_loss_block"] = block
+                metrics[f"{prefix}_ce_macro"] = ce
+                if self._kl_active():
+                    kl = kl_sum / kl_n if kl_n > 0 else 0.0
+                    metrics[f"{prefix}_kl_pooled"] = kl
+                    metrics[f"{prefix}_loss"] = ce + float(self.kl_coef) * kl
+                else:
+                    metrics[f"{prefix}_loss"] = ce
+                if not self._kl_select_logged:
+                    self._kl_select_logged = True
+                    log_info(f"[sn56][deveval] eval_loss = CE média por exemplo ({int(n_rows)} linhas) "
+                             f"+ kl_coef x KL agregado por token, como o validador; média por bloco={block}")
+        except Exception:
+            pass
+        self._kl_eval, self._kl_eval_fail = None, False
+        return output

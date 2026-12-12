@@ -78,12 +78,67 @@ class GuardDecision:
 
 _REASONS = {"none": "attention_only", "segconv": "conv_state_leak", "no_pack": "ssm_state_leak"}
 
+STATEFUL_MODEL_TYPES = frozenset({
+    "falcon_h1", "bamba", "jamba", "zamba", "zamba2", "nemotron_h", "mamba", "mamba2",
+    "falcon_mamba", "rwkv", "xlstm", "recurrent_gemma",
+})
+_LAYER_LIST_KEYS = ("layer_types", "layers_block_type", "block_types", "mtp_layers_block_type")
+_STATEFUL_LAYER_TOKENS = ("mamba", "ssm", "linear", "recurrent", "conv", "hybrid", "delta",
+                          "rnn", "lstm", "rwkv")
+_STATEFUL_KEY_PREFIXES = ("mamba_", "ssm_", "lru_", "conv1d_", "linear_conv_")
+_NESTED_CONFIG_KEYS = ("text_config", "llm_config", "language_config", "decoder")
+
+
+def _config_dicts(model_path, cfg=None) -> list:
+    out = []
+    if cfg is not None:
+        try:
+            out.append(cfg.to_dict())
+        except Exception:
+            pass
+    try:
+        with open(os.path.join(str(model_path), "config.json")) as f:
+            raw = json.load(f)
+        if isinstance(raw, dict):
+            out.append(raw)
+    except Exception:
+        pass
+    for d in list(out):
+        for k in _NESTED_CONFIG_KEYS:
+            if isinstance(d.get(k), dict):
+                out.append(d[k])
+    return out
+
+
+def stateful_mixer_evidence(model_path, cfg=None) -> str:
+    dicts = _config_dicts(model_path, cfg)
+    for d in dicts:
+        for key in _LAYER_LIST_KEYS:
+            layers = d.get(key)
+            if not isinstance(layers, (list, tuple)):
+                continue
+            bad = sorted({str(t) for t in layers
+                          if any(tok in str(t).lower() for tok in _STATEFUL_LAYER_TOKENS)})
+            if bad:
+                return f"{key}:{'+'.join(bad)}"
+    for d in dicts:
+        mt = _norm(d.get("model_type"))
+        if mt in STATEFUL_MODEL_TYPES:
+            return f"model_type:{mt}"
+        if any(isinstance(d.get(k), (list, tuple)) for k in _LAYER_LIST_KEYS):
+            continue
+        hits = sorted(k for k in d if str(k).lower().startswith(_STATEFUL_KEY_PREFIXES))
+        if hits:
+            return f"config_key:{hits[0]}"
+    return ""
+
 
 def resolve_guard(model_path, model_name: str = "") -> GuardDecision:
     
-    mt, source = "", "unresolved"
+    mt, source, cfg = "", "unresolved", None
     try:
-        mt = _type_from_config_obj(transformers.AutoConfig.from_pretrained(model_path))
+        cfg = transformers.AutoConfig.from_pretrained(model_path)
+        mt = _type_from_config_obj(cfg)
         source = "auto_config" if mt else source
     except Exception:
         mt = ""
@@ -92,6 +147,10 @@ def resolve_guard(model_path, model_name: str = "") -> GuardDecision:
         source = "config_json" if mt else source
     if mt:
         guard = packing_guard(mt)
+        if guard == "none":
+            evidence = stateful_mixer_evidence(model_path, cfg)
+            if evidence:
+                return GuardDecision(mt, source, "no_pack", f"stateful_mixer[{evidence}]")
         return GuardDecision(mt, source, guard, _REASONS[guard])
     hay = f"{model_name} {model_path}".lower()
     for frag, family in _HYBRID_NAME_HINTS:

@@ -641,6 +641,23 @@ def check_remaining_time_less_than_minutes(end_time: str, minutes: int) -> bool:
     return result
 
 
+def agree_any_rank(flag: bool) -> bool:
+    try:
+        dist = torch.distributed
+        if not (dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1):
+            return bool(flag)
+        dev = "cuda" if (dist.get_backend() == "nccl" and torch.cuda.is_available()) else "cpu"
+        t = torch.tensor([1 if flag else 0], dtype=torch.int32, device=dev)
+    except Exception:
+        return bool(flag)
+    try:
+        dist.all_reduce(t, op=dist.ReduceOp.MAX)
+    except Exception as e:
+        print(f"[sn56][stop-sync] all_reduce falhou ({type(e).__name__}); decisão local", flush=True)
+        return bool(flag)
+    return bool(int(t.item()) > 0)
+
+
 class WhenToEvalHandler:
     def __init__(self, end_time: str, save_before_remaining_time: int = 3, periodic_save_steps: int = -1, steps_per_epoch: int = -1, max_steps: int = -1):
         self.save_before_remaining_time = save_before_remaining_time
@@ -659,7 +676,8 @@ class WhenToEvalHandler:
             return {"eval": True, "reason": "periodic"}
         
         if self.save_before_remaining_time > 0 and not self.run_eval:
-            if check_remaining_time_less_than_minutes(self.end_time, self.save_before_remaining_time):
+            if agree_any_rank(check_remaining_time_less_than_minutes(
+                    self.end_time, self.save_before_remaining_time)):
                 print(f"tempo acabando, avaliando e salvando", flush=True)
                 self.run_eval = True
                 return {"eval": True, "reason": "end_time"}

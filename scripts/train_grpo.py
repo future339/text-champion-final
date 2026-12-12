@@ -281,6 +281,7 @@ def get_reward_funcs(dataset_type: dict, sample_data, has_extra_column: bool):
     reward_funcs_callable = []
     reward_func_names = []
     reward_weights = []
+    skipped_rewards = []
 
     reward_weights_list = [
         rf["reward_weight"] for rf in dataset_type["reward_functions"]
@@ -294,7 +295,13 @@ def get_reward_funcs(dataset_type: dict, sample_data, has_extra_column: bool):
         )
         if not is_valid:
             log_info(f"função de recompensa inválida:\n{reward_func_str}")
-            raise ValueError(f"Invalid reward function: {error_msg}")
+            skipped_rewards.append(i)
+            print(
+                f"[sn56][GRPO_REWARD_SKIPPED] idx={i} weight={reward_weights_list[i]:.4f} "
+                f"error={str(error_msg)[:500]!r} -> training on the remaining reward functions",
+                file=sys.stderr, flush=True,
+            )
+            continue
 
         reward_weight = reward_weights_list[i]
         reward_funcs_callable.append(reward_func_callable)
@@ -305,6 +312,21 @@ def get_reward_funcs(dataset_type: dict, sample_data, has_extra_column: bool):
         reward_weights.append(reward_weight)
 
         log_info(f"recompensa {i}: {func_name}, peso={reward_weight:.4f}")
+
+    if not reward_funcs_callable:
+        raise ValueError(
+            f"Invalid reward function: none of the {len(reward_weights_list)} reward functions validated"
+        )
+    if skipped_rewards:
+        total_weight = sum(reward_weights_list)
+        valid_weight = sum(reward_weights)
+        if total_weight > 0 and valid_weight > 0:
+            reward_weights = [w * total_weight / valid_weight for w in reward_weights]
+        print(
+            f"[sn56][GRPO_REWARD_SKIPPED] kept {len(reward_weights)}/{len(reward_weights_list)} "
+            f"reward functions (skipped idx {skipped_rewards}); renormalised weights={reward_weights}",
+            file=sys.stderr, flush=True,
+        )
 
     captured_rewards = {name: [] for name in reward_func_names}
     raw_rewards = {name: [] for name in reward_func_names}
