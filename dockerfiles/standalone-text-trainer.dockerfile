@@ -1,5 +1,8 @@
 FROM runpod/pytorch:2.8.0-py3.11-cuda12.8.1-cudnn-devel-ubuntu22.04
 
+# No pip/uv download caches in the layers: they only add GBs to the image.
+ENV PIP_NO_CACHE_DIR=1 UV_NO_CACHE=1
+
 RUN apt-get update && apt-get install -y \
     vim zip tmux iotop nvtop bmon wget nano zsh htop \
     && rm -rf /var/lib/apt/lists/*
@@ -56,6 +59,26 @@ RUN python -c "import transformers; v=transformers.__version__; assert v == '5.1
     python -c "import flash_attn, trl, peft, bitsandbytes" && \
     python -c "import torch, causal_conv1d_cuda; from causal_conv1d import causal_conv1d_fn, causal_conv1d_update" && \
     python -c "from deepspeed import DeepSpeedEngine; print('deps ok (deepspeed importable)')"
+
+# Affine GRPO task extras. All fail-soft: no other task type depends on them.
+#  - math-verify: the task's math reward imports it (main env: prep grading; GRPO venv: the vLLM guard). Without it
+#    the Affine path grades by boxed-answer equality.
+#  - flash-linear-attention, in its own directory and on PYTHONPATH only for train_affine.py: the Gated-DeltaNet fast
+#    path of the Qwen3.5 checkpoint. Without it transformers runs the slower torch path.
+RUN { uv pip install --system math-verify==0.9.0 latex2sympy2_extended==1.11.0 \
+      && python -c "from math_verify import parse, verify; assert verify(parse('\\\\boxed{4}'), parse('\\\\boxed{4}'))" \
+      && echo "math-verify (main env): present"; } \
+    || echo "math-verify (main env): ABSENT (fail-soft) - Affine prep grades by boxed equality"
+RUN { [ -x /workspace/grpo_py/bin/python ] \
+      && /workspace/grpo_py/bin/python -m uv pip install --python /workspace/grpo_py/bin/python \
+          math-verify==0.9.0 latex2sympy2_extended==1.11.0 \
+      && /workspace/grpo_py/bin/python -c "from math_verify import parse, verify" \
+      && echo "math-verify (grpo venv): present"; } \
+    || echo "math-verify (grpo venv): ABSENT (fail-soft)"
+RUN { pip install --no-deps --target /workspace/fla_pkgs fla-core==0.6.1 flash-linear-attention==0.6.1 \
+      && test -f /workspace/fla_pkgs/fla/ops/gated_delta_rule/__init__.py -a -f /workspace/fla_pkgs/fla/modules/__init__.py \
+      && echo "fla: present"; } \
+    || { rm -rf /workspace/fla_pkgs; echo "fla: ABSENT (fail-soft) - Affine training uses the torch gated-delta path"; }
 
 COPY scripts /workspace/scripts
 RUN chmod +x /workspace/scripts/entrypoint.sh

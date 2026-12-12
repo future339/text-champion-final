@@ -41,6 +41,7 @@ from core.models.utility_models import GrpoDatasetType
 from core.models.utility_models import InstructTextDatasetType
 from core.models.utility_models import TaskType
 import training_paths as train_paths
+import affine_data
 from instruct_config import get_training_json as get_instruct_training_json
 from dpo_config import get_training_json as get_dpo_training_json
 from grpo_config import get_training_json as get_grpo_training_json
@@ -544,6 +545,12 @@ def main():
     os.makedirs(ds_folder, exist_ok=True)
     request_path = os.path.join(ds_folder, f"training_request_{args.task_id}.json")
     model_path = str(train_paths.get_text_base_model_path(original_model_name))
+    try:  # before restore_scaling: judge the untouched base model; children inherit SN56_AUG_DECISION
+        import aug_boost
+        aug_boost.decide(model_path, str(args.task_type))
+    except Exception as exc:
+        os.environ["SN56_AUG_DECISION"] = f"off:decide_error {type(exc).__name__}"
+        print(f"[sn56][aug_boost] decide failed: {exc}", flush=True)
 
     is_openai = False
     if is_openai_model(original_model_name):
@@ -584,6 +591,16 @@ def main():
         "checking_mode": "first_time",
         "baseline_stats": baseline_stats,
     }
+
+    if args.task_type == TaskType.GRPOTASK.value and affine_data.is_affine_task(dataset_type_dict):
+        # Affine GRPO task (rollout/SFT columns, absolute vLLM scoring, a Qwen3.5 VL checkpoint): its own pipeline,
+        # which always leaves a model in the original checkpoint layout in submission_dir.
+        import torch
+        import affine_pipeline
+        affine_pipeline.run(train_info, ds_folder, output_dir, submission_dir, torch.cuda.device_count(),
+                            args.retries, args.expected_repo_name, run_training)
+        patch_wandb_symlinks(train_cst.WANDB_LOGS_DIR)
+        return
 
     if (
         args.task_type == TaskType.INSTRUCTTEXTTASK.value

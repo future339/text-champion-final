@@ -1290,7 +1290,8 @@ def main():
             log_info(f"[sn56][farejando] LR da busca {best_lr:.2e} substituído por "
                      f"SN56_LR_PIN_ABS={_lr_pin:.2e}")
             best_lr = _lr_pin
-        best_lr, _pin, _lr_unpinned = precise_update.apply_lr_pin(best_lr)
+        best_lr, _pin, _lr_unpinned = precise_update.apply_lr_pin(
+            best_lr, int(getattr(training_args, "world_size", 1) or 1))
         if _pin != 1.0:
             log_info(f"[sn56][farejando] LR {_lr_unpinned:.2e} x pino {_pin} = {best_lr:.2e}")
         trainer.args.learning_rate = best_lr

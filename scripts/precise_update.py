@@ -12,6 +12,7 @@ from pydantic import BaseModel
 from torch.optim.adamw import adamw as _adamw
 from transformers import Trainer, TrainerCallback
 
+import aug_boost
 import cautious_update
 import precise_carry8 as c8
 import phi_rtn_cosine
@@ -170,8 +171,15 @@ def lr_pin_mult() -> float:
     return float(v) if v is not None else float(DEFAULT_LR_PIN)
 
 
-def apply_lr_pin(lr: float) -> tuple:
-    pin = lr_pin_mult()
+# The x1.3 pin was measured on single-GPU tasks only (rounds 1-2). On the 2-GPU 4-8B round-3 task of the 12-07
+# tournament the pinned run placed last while the unpinned v5e line (sn56-text-2) placed second, so multi-GPU runs
+# keep the searched LR unless SN56_LR_PIN_MULT is set explicitly (then it applies everywhere).
+DEFAULT_LR_PIN_MULTI_GPU = 1.0
+
+
+def apply_lr_pin(lr: float, world_size: int = 1) -> tuple:
+    explicit = bool(os.environ.get(ENV_LR_PIN_MULT, "").strip())
+    pin = lr_pin_mult() if (explicit or int(world_size or 1) <= 1) else float(DEFAULT_LR_PIN_MULTI_GPU)
     return float(lr) * pin, pin, float(lr)
 
 
@@ -600,16 +608,27 @@ class PreciseAdamW(torch.optim.Optimizer):
                 loss = closure()
         if self.dirty:
             n = self.resync()
+        _aug_n = 0
         for gi, chunk in self._chunks:
             group = self.param_groups[gi]
             live = [p for p in chunk if p.grad is not None]
             if not live:
                 continue
             b1, b2 = group["betas"]
-            hp = Hyper(lr=float(group["lr"]), beta1=float(b1), beta2=float(b2),
-                       eps=float(group["eps"]), weight_decay=float(group["weight_decay"]))
-            self.rule.step(live, [p.grad for p in live], [self.state[p] for p in live], hp,
-                           None)
+            if self.phase in aug_boost.phases() and aug_boost.active():
+                buckets: dict = {}
+                for p in live:
+                    buckets.setdefault(aug_boost.mult_for(self.names.get(id(p), ""), p), []).append(p)
+                _aug_n += sum(len(v) for m, v in buckets.items() if m != 1.0)
+            else:
+                buckets = {1.0: live}
+            for mult, ps in buckets.items():
+                hp = Hyper(lr=float(group["lr"]) * mult, beta1=float(b1), beta2=float(b2),
+                           eps=float(group["eps"]), weight_decay=float(group["weight_decay"]))
+                self.rule.step(ps, [p.grad for p in ps], [self.state[p] for p in ps], hp,
+                               None)
+        if _aug_n:
+            aug_boost.log_once(_aug_n, sum(len(g["params"]) for g in self.param_groups), self.phase)
         self.n_steps += 1
         cautious_update.STATS.end_step(self.phase)
         return loss
@@ -1137,6 +1156,8 @@ class PreciseUpdateMixin:
             opt_model = self.model if model is None else model
             cls, kw, pl = optimizer_for(self.args, opt_model, phase=self.precise_phase)
             self.precise_plan = pl
+            if aug_boost._boost() > 1.0:
+                aug_boost.log_plan(self.precise_phase, bool(pl.on), str(pl.mode), str(pl.reason))
             if pl.on:
                 self.optimizer_cls_and_kwargs = (cls, kw)
                 if pl.mode == MasterAdamW.name and fp32_master_on():
