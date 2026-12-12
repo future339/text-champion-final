@@ -31,6 +31,9 @@ DEFAULTS = {
     "SN56_CAUTIOUS": "0",      # cautious AdamW on the fp32-master rule (A/B on the R2 replay before turning it on)
     "SN56_DPO_SCALE": "1",
     "SN56_DPO_MULTI_GPU_MEMBERS": "1",
+    "SN56_SCORED_WINDOW": "1",    # train only up to the length the scorer keeps (56-gradient)
+    "SN56_PROMPT_TARGETS": "0",   # 1 = the old random prompt-token targets on long-prompt data
+    "SN56_REPLICA_SOUP": "0",     # one trainer per GPU on two-GPU instruct/chat tasks; off until replayed on 2xH100
 }
 
 

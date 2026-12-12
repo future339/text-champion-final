@@ -38,6 +38,8 @@ import gc_tools
 import bw_tools
 import rehearsal
 from kl_trainer import KLRegularizedTrainer, load_base_model
+import release_defaults
+import replica_soup
 import lfm2_posid_conv
 import ssm_kernels
 from granite_flce import enable_granite_flce, wants_granite_flce
@@ -346,6 +348,11 @@ def main():
     argument_parser = transformers.HfArgumentParser((TrainingArguments, LoraArguments))
     (training_args, lora_args) = argument_parser.parse_args_into_dataclasses()
     train_info = json.load(open(training_args.request_path, "r"))
+    _replica_seed = replica_soup.child_seed()
+    if _replica_seed is not None:   # one of the two trainers of a two-GPU task: its own seed, so the models differ
+        training_args.seed = _replica_seed
+        training_args.data_seed = _replica_seed
+        log_info(f"[replica_soup] replica {os.environ.get(replica_soup.ENV_INDEX)}: seed {_replica_seed}")
     train_request = train_info["train_request"]
     task_id = train_request["task_id"]
 
@@ -407,7 +414,8 @@ def main():
         _prompt_tok = _ds.get("prompt_tokens", 0)
         _comp_tok = _ds.get("completion_tokens", 1)
         _pc_ratio = _prompt_tok / max(_comp_tok, 1)
-        if _pc_ratio > 5:
+        # The scorer reads answer tokens only. Off by default (56-gradient: 1.0702 -> 1.0608 on RAG-Instruct).
+        if _pc_ratio > 5 and release_defaults.raw("SN56_PROMPT_TARGETS").strip() == "1":
             _plw = 0.05 / max(1.0, _pc_ratio / 5.0)
             from utility import apply_prompt_loss_weight
             train_ds.eval_dataset = apply_prompt_loss_weight(train_ds.eval_dataset, plw=_plw)

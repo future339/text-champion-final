@@ -1,7 +1,8 @@
 import json
 import os
 
-STATE_FILE = "/tmp/trainer_state.json"
+# replica_soup.py gives each of its two trainers a private state file
+STATE_FILE = os.environ.get("SN56_STATE_FILE") or "/tmp/trainer_state.json"
 
 
 def get_state() -> dict:

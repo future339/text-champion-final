@@ -12,6 +12,7 @@ import torch
 from pydantic import BaseModel
 
 import pinned_stage
+import replica_soup
 
 try:
     import psutil
@@ -126,6 +127,10 @@ def ram_budget(files=None, unlimited: int = CGROUP_UNLIMITED, host_avail_fn=None
         avail = room if host is None else min(host, room)
     elif src in ("none", "cgroup_unlimited") and host is not None:
         src = "meminfo" if src == "none" else src
+    share = replica_soup.replica_count()
+    if share > 1:   # two trainers share this container: each counts on its share of the memory
+        lim, cur, host, avail = (None if v is None else int(v) // share for v in (lim, cur, host, avail))
+        src = f"{src}/{share}"
     return RamBudget(limit=lim, usage=cur, host_avail=host, avail=avail, source=src)
 
 

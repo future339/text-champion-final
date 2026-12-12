@@ -50,6 +50,7 @@ import pathlib
 from transformers import AutoConfig
 import lr_utils
 import restore_scaling
+import replica_soup
 
 def run_cmd_with_log(cmd: str, log_file_path: str, env_vars: dict = None):
     with open(log_file_path, "w") as log_file:
@@ -496,6 +497,15 @@ def main():
 
     args = parser.parse_args()
 
+    if replica_soup.wanted(args.task_type, args.hours_to_complete, args.expected_repo_name):
+        _made = replica_soup.run(
+            sys.argv[1:], args.task_id, args.hours_to_complete, args.expected_repo_name,
+            train_paths.get_checkpoints_output_path(args.task_id, args.expected_repo_name))
+        if _made is not None:
+            patch_wandb_symlinks(train_cst.WANDB_LOGS_DIR)
+            return
+        # the replicas could not be started: the normal flow below runs instead
+
     os.environ.setdefault("SN56_RUN_ROOT", _run_root(args))
     original_model_name = args.model
     original_task_type = args.task_type
@@ -529,7 +539,8 @@ def main():
     if not os.path.exists(submission_dir):
         os.makedirs(submission_dir, exist_ok=True)
 
-    output_dir = f"/workspace/scripts/soutputs/{args.task_id}"
+    _work = os.getcwd() if replica_soup.is_child() else "/workspace/scripts"   # each replica has its own copy
+    output_dir = os.path.join(_work, "soutputs", args.task_id)
     os.makedirs(output_dir, exist_ok=True)
     _stale_record = os.path.join(output_dir, sg.SUBMISSION_RECORD_FILE)
     if os.path.exists(_stale_record):

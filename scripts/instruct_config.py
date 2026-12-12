@@ -11,6 +11,7 @@ from model_utility import (
 from copy import deepcopy
 from lr_finder import estimate_starting_lr, finder_model_config
 from adaptive_max_length import compute_max_length
+import scored_rows
 import lfm2_posid_conv
 
 
@@ -305,27 +306,36 @@ def get_training_json(train_info: dict) -> dict:
     except Exception:
         pass
 
+    default_max = 2048
+    seq_dist = None
     if baseline_stats is not None:
         dataset_stats = baseline_stats.get("dataset", {})
         seq_dist = dataset_stats.get("seq_length_distribution")
         _guard = lfm2_posid_conv.resolve_guard(train_info["model_path"], model_name).guard
         packing_enabled = run_config["packing"] == "True" and _guard != "no_pack"
-        default_max = 2048
         max_length = compute_max_length(
             seq_dist, default=default_max, packing=packing_enabled,
             model_max_length=model_max_pos,
         )
-        if max_length > default_max:
-            ratio = default_max / max_length
-            old_bs = run_config["batch_size"]
-            run_config["batch_size"] = max(1, int(old_bs * ratio))
-            print(
-                f"[instruct_config] max_length {default_max} -> {max_length}, "
-                f"batch_size {old_bs} -> {run_config['batch_size']}",
-                flush=True,
-            )
     else:
         max_length = None
+
+    # The scorer drops rows above its window, so do not train or select checkpoints on them (scored_rows.py).
+    _scored = scored_rows.training_length(max_length, model_max_pos, fallback=default_max,
+                                          median=(seq_dist or {}).get("p50"))
+    print(_scored.describe(), flush=True)
+    if _scored.capped:
+        max_length = _scored.length
+
+    if max_length is not None and max_length > default_max:
+        ratio = default_max / max_length
+        old_bs = run_config["batch_size"]
+        run_config["batch_size"] = max(1, int(old_bs * ratio))
+        print(
+            f"[instruct_config] max_length {default_max} -> {max_length}, "
+            f"batch_size {old_bs} -> {run_config['batch_size']}",
+            flush=True,
+        )
 
     run_config["learning_rate"] *= train_info["reg_ratio"]
     run_cmd = get_run_cmd(run_config, run_config["gpu_nums"])
