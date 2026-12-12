@@ -13,7 +13,8 @@ TRIES = [{"micro": m, "accum": 1, "fits": True, "secs": s, "tok_s": m * 300 / s}
 
 
 def _fresh(monkeypatch, **env):
-    for k in ("SN56_BIG_DATA", "SN56_BIG_DATA_MIN_ROWS", "SN56_BIG_DATA_BATCH_CLOCK", "SN56_BIG_DATA_RUN_SHARE"):
+    for k in ("SN56_BIG_DATA", "SN56_BIG_DATA_MIN_ROWS", "SN56_BIG_DATA_PACKED_MIN_ROWS", "SN56_BIG_DATA_BATCH_CLOCK",
+              "SN56_BIG_DATA_RUN_SHARE"):
         monkeypatch.delenv(k, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(k, v)
@@ -62,7 +63,8 @@ def test_big_dataset_with_plenty_of_time_is_unchanged(monkeypatch):
     (74000, 1159, 0.353, 3090.0, True),     # Qwen2-0.5B at batch 64: 3 epochs = 1228 s of ~3090 s
     (8395, 262, 0.61, 2100.0, False),       # LFM2.5: below the row floor
     (20000, 312, 0.35, 3000.0, False),      # big-ish but 3 epochs take 11% of the time: members still make sense
-    (39000, 610, 0.80, 3000.0, False),      # takes most of the time but below the 40,000-row floor
+    (14000, 610, 0.80, 3000.0, False),      # takes most of the time but below the 15,000 packed-row floor
+    (17211, 1075, 0.427, 2899.0, True),     # replay 5b874521 (Qwen2.5-Math-1.5B, 17.2k packed rows): 1.2733 -> 1.2685
 ])
 def test_run_length_trigger(monkeypatch, n_train, spe, t, remaining, want):
     bd, _ = _fresh(monkeypatch)
@@ -84,10 +86,17 @@ def test_member_gate_stands_down_only_in_big_mode(monkeypatch):
 
 
 def test_row_floor_is_40000(monkeypatch):
+    """min_rows() is the ORIGINAL-example floor of big_batch / branch_members; the triggers use the packed floor."""
     bd, bp = _fresh(monkeypatch)
     assert bd.min_rows() == 40000
-    _plan(bp, 39999)
+    assert bd.packed_min_rows() == 15000
+    _plan(bp, 14999)
     assert not bd.batch_armed()
+    bd, _ = _fresh(monkeypatch)
+    assert bd.batch_trigger(17211, 0.37) is True   # replay 5b874521 (17.2k packed rows, clock share 0.37)
+    assert bd.batch_trigger(14999, 0.37) is False
+    bd, _ = _fresh(monkeypatch, SN56_BIG_DATA_PACKED_MIN_ROWS="20000")
+    assert bd.batch_trigger(17211, 0.37) is False
     bd, bp = _fresh(monkeypatch)
     _plan(bp, 45230)                              # Qwen3-1.7B / OpenThoughts-math, packed
     assert bd.batch_armed()
