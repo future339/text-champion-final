@@ -16,13 +16,11 @@ The overfit patience rule and the time-overrun shrink are untouched: they still 
   SN56_BIG_DATA_MIN_ROWS          ORIGINAL examples below which a task is not "big data" for big_batch.py and
                                   branch_members.c_mode (min_rows(), default 40000; not used by the triggers here)
 
-Packed floor 15000 (was the 40000 example floor): replay of the real task 5b874521 (augmented Qwen2.5-Math-1.5B,
-50.7k examples -> 17.2k packed rows, 1 h, tournament 2026-12-07) under the validator contract and its evaluator:
-floor 40000 -> the main run stopped after 1 epoch and four soup members took the other ~27 min for -0.003 dev:
-test loss 1.2745 / 1.2733 (two runs; 9th of 10 real miners); floor 10000 -> fastest batch, main run ~2.4 epochs:
-1.2685 (7th; winner 1.2653). The 8.9k-row task a15b846a (2nd of 8 real miners) stays below the floor, unchanged.
-  SN56_BIG_DATA_BATCH_CLOCK       share of the budget the planned epochs need at the default batch (default 0.20)
-  SN56_BIG_DATA_RUN_SHARE         share of the remaining time one full main run needs (default 0.30)
+Packed floor 15000 (was the 40000 example floor). Evidence is weak: replays of real task 5b874521 (augmented
+Qwen2.5-Math-1.5B, 17.2k packed rows, 1 h) scored by the validator's evaluator. On a slower H100 NVL the mode armed and
+test loss went from 1.2745 / 1.2733 to 1.2685 / 1.2716. On an H100 SXM (the validator's GPU) one full run needs only
+0.28 of the time, below RUN_SHARE, so the mode stays off and v8.7 and this version tie: 1.2668 / 1.2669. No run has
+yet tested the lower floor arming on an H100 SXM.
 """
 import os
 

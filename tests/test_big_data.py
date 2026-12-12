@@ -64,7 +64,7 @@ def test_big_dataset_with_plenty_of_time_is_unchanged(monkeypatch):
     (8395, 262, 0.61, 2100.0, False),       # LFM2.5: below the row floor
     (20000, 312, 0.35, 3000.0, False),      # big-ish but 3 epochs take 11% of the time: members still make sense
     (14000, 610, 0.80, 3000.0, False),      # takes most of the time but below the 15,000 packed-row floor
-    (17211, 1075, 0.427, 2899.0, True),     # replay 5b874521 (Qwen2.5-Math-1.5B, 17.2k packed rows): 1.2733 -> 1.2685
+    (17211, 1075, 0.427, 2899.0, True),     # replay 5b874521 at H100 NVL speed (on SXM: share 0.28, off)
 ])
 def test_run_length_trigger(monkeypatch, n_train, spe, t, remaining, want):
     bd, _ = _fresh(monkeypatch)
