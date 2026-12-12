@@ -34,6 +34,7 @@ import gpu_soup
 import host_snapshot
 import kind_fix
 import logit_calib
+import dpo_scale
 import lr_search
 import member_guard
 import member_pricing as mp
@@ -936,9 +937,27 @@ def sft_objective(trainer) -> bool:
 
 def tail_reserves(facts: Attempt0Facts, devfit_enabled: bool,
                   devpass_legacy: float, measured_devpass: bool = False) -> planner_clock.TailReserve:
-    return logit_calib.price_tail(_tail_reserve_base(facts, devfit_enabled, devpass_legacy,
-                                                     measured_devpass),
-                                  facts.eval_runtime, planner_clock.write_secs(facts.clock_stats))
+    _t_write = planner_clock.write_secs(facts.clock_stats)
+    return dpo_scale.price_tail(
+        logit_calib.price_tail(_tail_reserve_base(facts, devfit_enabled, devpass_legacy, measured_devpass),
+                               facts.eval_runtime, _t_write),
+        facts.eval_runtime, _t_write)
+
+
+def _dpo_scale_ship(model2, trainer2, submission_dir: str, end_time, hold_secs: float, t_write: float,
+                    log: Callable[[str], None], out=None, site: str = "cross_soup") -> None:
+    """DPO runs: fit the update scale of the shipped soup on the dev pairs, before its dev pass (dpo_scale)."""
+    if not dpo_scale.registered():
+        return
+    try:
+        res = dpo_scale.fit_and_ship(
+            model2, trainer=trainer2, ref_model=getattr(trainer2, "ref_model", None),
+            submission_dir=submission_dir, end_time=end_time, hold_secs=float(hold_secs or 0.0),
+            t_save=float(t_write or 0.0), log=log, site=site)
+        if res is not None and out is not None:
+            out.artefacts_meta["dpo_scale"] = res
+    except Exception as exc:
+        log(f"[sn56][dpo-scale] {site}: falhou ({exc}), soup mantido")
 
 
 def _calib_ship(model2, ckpt_avg, submission_dir: str, end_time, hold_secs: float,
@@ -1749,6 +1768,9 @@ def a0_soup_dev_pass(*, plan: "DevfitPlan", ckpt_avg, a0_state: Optional[dict],
     if _multi():
         trainer.model_wrapped = trainer.accelerator.prepare_model(trainer.model)
     info["rebuild_secs"] = round(time.time() - t0, 2)
+    _dpo_scale_ship(model, trainer, submission_dir, end_time,
+                    hold_secs=float(reserve) + float(plan.budget_secs_a0 or 0.0),
+                    t_write=float(save_secs or 0.0), log=log, site="a0_soup")
     res = post_soup_dev_pass(plan=plan, trainer2=trainer, model2=model,
                              submission_dir=submission_dir, end_time=end_time,
                              reserve=reserve, save_secs=save_secs, eval_secs=eval_secs,
@@ -4099,6 +4121,9 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
                     _fm.release()
             _calib_ship(model2, ckpt_avg, train_request["submission_dir"], end_time,
                         decision.reserve + decision.devpass_reserve, facts, log, out)
+            _dpo_scale_ship(model2, trainer2 if trainer2 is not None else getattr(ckpt_avg, "trainer", None),
+                            train_request["submission_dir"], end_time,
+                            decision.reserve + decision.devpass_reserve, _save_secs, log, out)
 
             try:   # candidate M6.2: free cached / unreferenced GPU memory before the dev pass (deepseek-6.7B OOM)
                 _collect()

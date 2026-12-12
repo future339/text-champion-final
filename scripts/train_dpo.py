@@ -36,6 +36,8 @@ from customized_trainer import resize_if_needed, set_generation_config, CustomEv
 from checkpoint_avg_callback import AdaptiveTrainingCallback
 from state_manager import get_state, set_state
 import member_guard
+import dpo_scale
+import save_guard as sg
 
 from transformers import (
     Trainer,
@@ -719,6 +721,7 @@ def main():
 
     train_ds = get_dataset(train_path, train_request["dataset_type"])
     dev_ds = get_dataset(dev_path, train_request["dataset_type"])
+    dpo_scale.register_dev(dev_ds, log=log_info)
 
     log_info(f"nós={training_args.world_size}")
     total_steps_per_epoch = len(train_ds) // (
@@ -1055,6 +1058,16 @@ def main():
             train_request["save_before_remaining_time"] + min(15.0, max(2.0, _dev_pass_secs / 60)))
         log_info(f"[sn56][devfit] orçamento ~{_dev_pass_secs:.0f}s; parada final em "
                  f"T-{when_to_eval_handler.save_before_remaining_time:.1f}min")
+    # dpo_scale runs just before the dev pass on the shipped model: end the main run earlier by its estimated cost.
+    if dpo_scale.registered() and is_final_run and _avg_mode == "ram":
+        _scale_mc = (_t_per_step / max(1, training_args.gradient_accumulation_steps
+                                      * training_args.per_device_train_batch_size)
+                     if _t_per_step is not None else None)
+        _scale_secs = dpo_scale.estimate_secs(len(dev_ds), training_args.world_size, _scale_mc)
+        when_to_eval_handler.save_before_remaining_time = (
+            float(when_to_eval_handler.save_before_remaining_time) + min(10.0, max(1.0, _scale_secs / 60)))
+        log_info(f"[sn56][dpo-scale] orçamento ~{_scale_secs:.0f}s; parada final em "
+                 f"T-{when_to_eval_handler.save_before_remaining_time:.1f}min")
 
     def _st_static_facts() -> dict:
         return dict(
@@ -1166,6 +1179,21 @@ def main():
     except Exception as _e:
         log_info(f"[sn56][traj2] wiring falhou ({_e})")
     _st_mutated = bool(getattr(_st_out, "mutated", False))
+
+    # No members: the a0 model in memory is the shipped one. Fit the update scale on it before the dev pass
+    # (with members, second_trajectory does it on the soup it ships).
+    if not _st_mutated and is_final_run and _avg_mode == "ram" and dpo_scale.registered():
+        try:
+            dpo_scale.fit_and_ship(
+                trainer.model, trainer=trainer, ref_model=getattr(trainer, "ref_model", None),
+                submission_dir=train_request["submission_dir"], end_time=train_request["end_time"],
+                hold_secs=float(_dev_pass_secs if _dev_pass_secs is not None else 300.0),
+                may_write=((lambda: sg.may_write_from_memory(training_args.output_dir,
+                                                              getattr(ckpt_avg, "best_loss", None))[0])
+                           if ckpt_avg is not None else None),
+                log=log_info, site="a0")
+        except Exception as _e:
+            log_info(f"[sn56][dpo-scale] falhou ({_e}), mantendo o modelo treinado")
 
     try:
         _dev_n = len(dev_ds)
