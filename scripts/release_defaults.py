@@ -30,6 +30,7 @@ DEFAULTS = {
     "SN56_HALF_BATCH_MIN_ROWS": "4",  # v8.6: never halve below 4 rows per step (4 -> 2 lost on Qwen2/RAG)
     "SN56_CAUTIOUS": "0",      # cautious AdamW on the fp32-master rule (A/B on the R2 replay before turning it on)
     "SN56_DPO_SCALE": "1",
+    "SN56_DPO_MULTI_GPU_MEMBERS": "1",
 }
 
 

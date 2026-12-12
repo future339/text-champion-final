@@ -38,6 +38,7 @@ from state_manager import get_state, set_state
 import member_guard
 import dpo_scale
 import save_guard as sg
+import dpo_members
 
 from transformers import (
     Trainer,
@@ -1091,7 +1092,10 @@ def main():
             total_secs=max(0.0, float(train_request.get("hours_to_complete", 2)) * 3600.0 - 180.0),
         )
 
-    _dpo_members_world_ok = int(training_args.world_size) == 1
+    _dpo_members_world_ok, _dpo_members_why = dpo_members.world_ok(training_args.world_size, _sharded)
+    if int(training_args.world_size) > 1:
+        log_info(f"[sn56][traj2] membros com {int(training_args.world_size)} GPUs: "
+                 f"{'sim' if _dpo_members_world_ok else 'não'} ({_dpo_members_why})")
 
     if ckpt_avg is not None and _dpo_members_world_ok:
         try:
@@ -1161,6 +1165,8 @@ def main():
             eval_runtime=_st_eval_runtime,
             skip_reason=("" if _devfit_ok else
                          f"final={is_final_run},mode={_avg_mode},dev={len(dev_ds)}"),
+            collective_timeout=dpo_members.collective_timeout(_st_facts, training_args),
+            ddp_timeout=float(getattr(training_args, "ddp_timeout", 1800) or 1800),
         )
         if _dpo_members_world_ok:
             model = None
@@ -1173,7 +1179,7 @@ def main():
         else:
             _gate_dpo = second_trajectory._gate(_st_facts, training_args)
             if _gate_dpo in (None, "no_best_step"):
-                _gate_dpo = f"world_size={int(training_args.world_size)}"
+                _gate_dpo = _dpo_members_why
             _st_out.reason = _gate_dpo
             log_info(f"[sn56][traj2] inativo ({_gate_dpo})")
     except Exception as _e:
