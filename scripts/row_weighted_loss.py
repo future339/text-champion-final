@@ -15,7 +15,9 @@ IGNORE_INDEX = -100
 ENV_ALPHA = "SN56_ROW_WEIGHT_ALPHA"
 ENV_CAP = "SN56_ROW_LOSS_CAP"
 ENV_CHUNK = "SN56_ROW_LOSS_CHUNK"
-DEFAULT_ALPHA = 0.25
+# Instruct/chat only (RowWeightedTrainer, train_instruct). Replayed on H100 SXM against the real evaluator:
+# 5b874521 (12/07 R2) 0.25 -> 1.26642, 0.5 -> 1.26165, 1.0 -> 1.26130; a15b846a 0.25 -> 0.58193, 1.0 -> 0.57457.
+DEFAULT_ALPHA = 1.0
 LEN_POW = 0.5  # row weight = answer_len ** LEN_POW (1 = every token, 0 = every row)
 # In-budget ensemble: while MEMBER_RMS["on"] is set (some soup members only, see second_trajectory) the row term is
 # the RMS of the answer's token losses with weight answer_len ** RMS_POW, as candidate A. Main run, dev-pass and every
