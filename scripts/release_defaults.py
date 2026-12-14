@@ -1,7 +1,7 @@
 import os
 
 DEFAULTS = {
-    "SN56_LARGE_NO_REPAIR": "0",   # 1: no pruned-weight repair boost for instruct models >= 4B params
+    "SN56_LARGE_NO_REPAIR": "1",   # no pruned-weight repair boost for instruct models >= 4B params: 12/07 R3 Hermes-7B 1.61949 -> 1.61714
     "SN56_LARGE_NO_RMS": "0",      # 1: no RMS-loss soup members for instruct models >= 4B params
     "SN56_RESTORE_SCALING": "1",
     "SN56_DEPTH_FIRST": "1",
