@@ -15,15 +15,21 @@ IGNORE_INDEX = -100
 ENV_ALPHA = "SN56_ROW_WEIGHT_ALPHA"
 ENV_CAP = "SN56_ROW_LOSS_CAP"
 ENV_CHUNK = "SN56_ROW_LOSS_CHUNK"
-# Instruct/chat only (RowWeightedTrainer, train_instruct). Replayed on H100 SXM against the real evaluator:
-# 5b874521 (12/07 R2) 0.25 -> 1.26642, 0.5 -> 1.26165, 1.0 -> 1.26130; a15b846a 0.25 -> 0.58193, 1.0 -> 0.57457.
-DEFAULT_ALPHA = 1.0
-# Same replays, 12/07 R3 (Hermes-2-Pro-Mistral-7B, 2xH100): 0.25 -> 1.61987, 1.0 -> 1.62135. Models at or above
-# LARGE_MODEL_PARAMS keep v3's 0.25; set once from the loaded instruct model (set_model_params). SN56_ROW_WEIGHT_ALPHA
-# still overrides both.
+# Instruct/chat only (RowWeightedTrainer, train_instruct); DPO/GRPO never call it. The default follows the spread of
+# answer lengths in the validator's baseline stats (completion p95 / p50): the per-row term only matters when lengths
+# vary. Replays on H100 SXM against the real evaluator, alpha 0.25 vs 1.0 (lower is better):
+#   a15b846a  Qwen2.5-1.5B     spread 3.28  0.58193 vs 0.57457  -> 1.0
+#   5b874521  Qwen-Math-1.5B   spread 3.65  1.26642 vs 1.26130  -> 1.0
+#   b6e802ec  TinyLlama-1.1B   spread 2.63  1.41375 vs 1.41487  -> 0.25
+#   78a48ca9  Hermes-7B 2xGPU  spread 1.33  1.61987 vs 1.62135  -> 0.25
+# No stats -> v3's 0.25. SN56_ROW_WEIGHT_ALPHA overrides.
+SPREAD_ALPHA = 1.0
+DEFAULT_ALPHA = 0.25
+SPREAD_GATE = 3.0
+# Large-model switches (repair boost, RMS members) use the parameter count the instruct loader records once.
 LARGE_MODEL_PARAMS = 4.0e9
-LARGE_MODEL_ALPHA = 0.25
 _MODEL_PARAMS = {"n": None}
+_SPREAD = {"done": False, "v": None}
 LEN_POW = 0.5  # row weight = answer_len ** LEN_POW (1 = every token, 0 = every row)
 # In-budget ensemble: while MEMBER_RMS["on"] is set (some soup members only, see second_trajectory) the row term is
 # the RMS of the answer's token losses with weight answer_len ** RMS_POW, as candidate A. Main run, dev-pass and every
@@ -44,7 +50,36 @@ def set_model_params(n) -> None:
     """Record the instruct model's parameter count once (first load wins; members reload the same model)."""
     if _MODEL_PARAMS["n"] is None and n:
         _MODEL_PARAMS["n"] = int(n)
-        log_info(f"[sn56][rowloss] modelo {int(n) / 1e9:.2f}B params -> alpha padrão {size_default_alpha()}")
+        log_info(f"[sn56][rowloss] modelo {int(n) / 1e9:.2f}B params; alpha padrão {data_default_alpha()}")
+
+
+def completion_spread() -> Optional[float]:
+    """p95 / p50 of completion lengths from the validator's baseline stats, or None."""
+    if _SPREAD["done"]:
+        return _SPREAD["v"]
+    _SPREAD["done"] = True
+    raw = os.environ.get("BASELINE_STATS_PATH") or os.environ.get("BASELINE_STATS") or ""
+    try:
+        if os.path.isfile(raw):
+            import json
+            with open(raw) as f:
+                stats = json.load(f)
+        elif raw.strip().startswith("{"):
+            import json
+            stats = json.loads(raw)
+        else:
+            return None
+        d = ((stats or {}).get("dataset") or {}).get("completion_length_distribution") or {}
+        p50, p95 = float(d.get("p50") or 0), float(d.get("p95") or 0)
+        _SPREAD["v"] = (p95 / p50) if p50 > 0 and p95 > 0 else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        _SPREAD["v"] = None
+    return _SPREAD["v"]
+
+
+def data_default_alpha() -> float:
+    sp = completion_spread()
+    return SPREAD_ALPHA if (sp is not None and sp >= SPREAD_GATE) else DEFAULT_ALPHA
 
 
 def is_large_model() -> bool:
@@ -59,14 +94,9 @@ def large_model_off(env: str) -> bool:
     return is_large_model() and release_defaults.raw(env).strip().lower() in ("1", "true", "yes", "on")
 
 
-def size_default_alpha() -> float:
-    n = _MODEL_PARAMS["n"]
-    return LARGE_MODEL_ALPHA if (n is not None and n >= LARGE_MODEL_PARAMS) else DEFAULT_ALPHA
-
-
 def row_weight_alpha(default: Optional[float] = None) -> float:
     if default is None:
-        default = size_default_alpha()
+        default = data_default_alpha()
     raw = os.environ.get(ENV_ALPHA)
     if raw is None or raw.strip() == "":
         return float(default)

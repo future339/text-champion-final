@@ -155,26 +155,27 @@ def test_kl_dev_metric_is_the_scorers(tmp_path, monkeypatch):
     assert got["eval_loss"] == pytest.approx(sum(ce) / 3 + 0.7 * kl / n, rel=1e-4)
 
 
-def test_row_alpha_by_model_size(monkeypatch):
-    import importlib, os
+def test_row_alpha_by_length_spread(monkeypatch, tmp_path):
+    import importlib, json
     if "utility" not in sys.modules:
         monkeypatch.setitem(sys.modules, "utility", types.SimpleNamespace(log_info=lambda *a, **k: None))
     import row_weighted_loss as rwl
+    monkeypatch.delenv(rwl.ENV_ALPHA, raising=False)
+    monkeypatch.delenv("BASELINE_STATS", raising=False)
+    # completion p50 / p95 of the four replayed tasks -> the alpha that won there
+    for p50, p95, want in ((197, 646, 1.0), (107, 391, 1.0), (43, 113, 0.25), (67, 89, 0.25)):
+        f = tmp_path / f"b{p50}.json"
+        f.write_text(json.dumps({"task_type": "instruct", "dataset": {
+            "completion_length_distribution": {"p50": p50, "p95": p95}}}))
+        monkeypatch.setenv("BASELINE_STATS_PATH", str(f))
+        importlib.reload(rwl)
+        assert rwl.row_weight_alpha() == want, (p50, p95)
+    monkeypatch.delenv("BASELINE_STATS_PATH")
     importlib.reload(rwl)
-    os.environ.pop(rwl.ENV_ALPHA, None)
-    assert rwl.row_weight_alpha() == 1.0          # size unknown -> small-model default
-    rwl.set_model_params(1_540_000_000)           # Qwen2.5-1.5B
-    assert rwl.row_weight_alpha() == 1.0
-    rwl.set_model_params(7_240_000_000)           # first load wins
-    assert rwl.row_weight_alpha() == 1.0
-    importlib.reload(rwl)
-    rwl.set_model_params(7_240_000_000)           # Hermes-2-Pro-Mistral-7B
-    assert rwl.row_weight_alpha() == 0.25
-    os.environ[rwl.ENV_ALPHA] = "0.5"
-    try:
-        assert rwl.row_weight_alpha() == 0.5      # env still overrides
-    finally:
-        os.environ.pop(rwl.ENV_ALPHA, None)
+    assert rwl.row_weight_alpha() == 0.25                 # no stats -> v3
+    monkeypatch.setenv(rwl.ENV_ALPHA, "0.5")
+    assert rwl.row_weight_alpha() == 0.5                  # env still overrides
+    monkeypatch.delenv(rwl.ENV_ALPHA)
     importlib.reload(rwl)
 
 
