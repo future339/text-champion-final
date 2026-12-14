@@ -219,7 +219,13 @@ def main(argv: list) -> int:
         merge(argv[1], argv[2], argv[3])
         return 0
     if len(argv) >= 3 and argv[0] == "fallback":
-        fallback(argv[1], argv[2])
+        # SN56_AFFINE_FALLBACK_NOISE: relative embedding noise (default 1e-4, below bf16 spacing for nearly every
+        # weight, so behaviour is unchanged while the bytes differ); 0 writes a bit-exact copy of the original.
+        try:
+            rel = float(os.environ.get("SN56_AFFINE_FALLBACK_NOISE", "1e-4"))
+        except ValueError:
+            rel = 1e-4
+        fallback(argv[1], argv[2], relative=max(0.0, rel))
         return 0
     print(__doc__)
     return 2

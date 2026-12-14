@@ -322,3 +322,18 @@ def test_trainer_loop_rule_matches_guard():
              [rng.randrange(5000) for _ in range(3000)], [7] * 600]
     for ids in cases:
         assert ta.has_loop(ids) == affine_guard.loops(ids)
+
+
+def test_affine_default_ships_original_without_training(monkeypatch, tmp_path):
+    import affine_pipeline as ap
+    calls = []
+    monkeypatch.delenv("SN56_AFFINE_TRAIN", raising=False)
+    monkeypatch.setattr(ap, "_run", lambda cmd, *a, **k: calls.append(cmd) or True)
+    monkeypatch.setattr(ap, "build_request", lambda *a, **k: {"train_request": {"affine": {"learning_rate": 5e-5}}})
+    trained = []
+    info = {"task_id": "t", "model_path": str(tmp_path / "m"), "model_name": "m",
+            "end_time": "2099-01-01 00:00:00"}
+    shipped = ap.run(info, str(tmp_path), str(tmp_path / "o"), str(tmp_path / "s"), 2, 1, "repo",
+                     lambda *a, **k: trained.append(a))
+    assert shipped is False and not trained
+    assert [c[1] for c in calls] == ["affine_weights.py"] and calls[0][2] == "fallback"

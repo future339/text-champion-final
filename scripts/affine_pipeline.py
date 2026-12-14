@@ -5,6 +5,8 @@ Every step fails soft: whatever goes wrong, the submission directory ends up hol
 original weights (affine_weights.fallback), never a text-only re-save that the evaluator would not count as a fine-tune.
 
 Switches (environment):
+  SN56_AFFINE_TRAIN        "0" (default) skips prep/training/guard and ships the original weights; "1" trains.
+                           Training on off-policy traces lowered held-out accuracy 0.617 -> 0.445 (GPU run 1, 12/12).
   SN56_AFFINE_GUARD        "1" (default) runs the vLLM guard when time allows, "0" skips it
   SN56_AFFINE_LR, SN56_AFFINE_LORA_R, SN56_AFFINE_LORA_ALPHA, SN56_AFFINE_GLOBAL_BATCH, SN56_AFFINE_EPOCHS,
   SN56_AFFINE_MAX_LENGTH, SN56_AFFINE_RESERVE_SECONDS     training hyperparameters (defaults in HYPER)
@@ -56,6 +58,10 @@ def _env(name, default):
         return type(default)(raw)
     except ValueError:
         return default
+
+
+def train_wanted() -> bool:
+    return os.environ.get("SN56_AFFINE_TRAIN", "0").strip().lower() in ("1", "true", "yes", "on")
 
 
 def guard_wanted() -> bool:
@@ -209,6 +215,10 @@ def ship_dir(src: str, dst: str) -> None:
         shutil.move(os.path.join(src, entry), os.path.join(dst, entry))
 
 
+class _SkipTraining(Exception):
+    pass
+
+
 def run(train_info: dict, ds_folder: str, output_dir: str, submission_dir: str, gpus: int, retries: int,
         expected_repo_name: str, run_training) -> bool:
     """Train and ship the Affine GRPO task. Returns whether a trained candidate (not the fallback) was shipped."""
@@ -225,7 +235,11 @@ def run(train_info: dict, ds_folder: str, output_dir: str, submission_dir: str, 
 
     shipped_candidate = False
     cand_dir = os.path.join(output_dir, "affine_candidate")
+    if not train_wanted():
+        log("training off (SN56_AFFINE_TRAIN=0): shipping the original weights")
     try:
+        if not train_wanted():
+            raise _SkipTraining()
         prep_ok = _run(["python", "affine_data.py", request_path], os.path.join(ds_folder, f"affine_prep_{task_id}.log"))
         if prep_ok:
             cmd = train_command(request_path, output_dir, gpus, float(hp["learning_rate"]))
@@ -256,6 +270,8 @@ def run(train_info: dict, ds_folder: str, output_dir: str, submission_dir: str, 
         if candidate:
             ship_dir(cand_dir, submission_dir)
             shipped_candidate = True
+    except _SkipTraining:
+        pass
     except Exception as exc:  # never leave the submission empty
         log(f"pipeline error {type(exc).__name__}: {exc}")
     if not shipped_candidate:
