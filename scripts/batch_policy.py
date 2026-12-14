@@ -80,6 +80,16 @@ def enabled() -> bool:
     return mode() in MODES
 
 
+STEP_DOWN_FRAC = 0.85
+STEP_DOWN_FROM_ROWS = 64
+STEP_DOWN_MIN_ROWS = 32
+
+
+def step_down_on() -> bool:
+    import release_defaults
+    return release_defaults.raw("SN56_BATCH_STEP_DOWN").strip().lower() in ("1", "true", "yes", "on")
+
+
 def throughput_frac() -> float:
     return min(1.0, max(0.5, _env_float("SN56_BATCH_THROUGHPUT_FRAC", DEFAULT_THROUGHPUT_FRAC)))
 
@@ -1054,8 +1064,26 @@ def plan_v3(tries: list, world_size: int, n_rows: int, row_tokens: float, total_
         t_thr = secs_of.get((micro_thr, 1), 0.0)
         rows_thr = micro_thr * world_size
         c_thr = _clock_share(epochs_plan, n_rows, rows_thr, t_thr, total_secs, train_util)
+    step_down = None
+    if not big and step_down_on() and fr > STEP_DOWN_FRAC and micro_thr * world_size >= STEP_DOWN_FROM_ROWS:
+        # A fast GPU (H100 SXM) can lift the 90%-of-peak pick from 32 to 64 rows and halve the optimizer steps; the
+        # 12/07 R1 replay (TinyLlama, 64k rows) lost 0.005 to that against the same code at 32 rows. Re-read the full
+        # ladder at STEP_DOWN_FRAC and take the smaller rung only while it keeps >= STEP_DOWN_MIN_ROWS rows, so tasks
+        # already at 32 rows or fewer (12/07 R2, a15b846a, R3) plan exactly as before.
+        _sd_tries = [t for t in (ladder or tries) if t.get("fits") and t.get("secs")]
+        (m2, _, b2, _, _), rd2 = choose_rung_read(_sd_tries, STEP_DOWN_FRAC, allow_accum=False, ladder=ladder)
+        _sd_secs = {(int(t["micro"]), int(t.get("accum", 1) or 1)): float(t["secs"]) for t in _sd_tries}
+        _c2 = _clock_share(epochs_plan, n_rows, m2 * world_size, _sd_secs.get((m2, 1), 0.0), total_secs, train_util)
+        # only while the run stays data-bound: a clock-bound run would re-pick (and the step-down would not be measured)
+        if m2 < micro_thr and m2 * world_size >= STEP_DOWN_MIN_ROWS and c_thr <= cmax and _c2 <= cmax:
+            secs_of.update(_sd_secs)
+            step_down = (micro_thr, m2)
+            micro_thr, thr_best, read_thr = m2, b2, rd2
+            t_thr = secs_of.get((micro_thr, 1), 0.0)
+            rows_thr = micro_thr * world_size
+            c_thr = _c2
     micro, accum, best_tok_s, best_micro, best_accum = micro_thr, 1, thr_best, micro_thr, 1
-    branch = "big_data" if big else "data"
+    branch = ("big_data" if big else "data") + ("_stepdown" if step_down else "")
     if c_thr > cmax:
         (micro, accum, best_tok_s, best_micro, best_accum), read_clock = choose_rung_read(
             tries, fr, allow_accum=True, ladder=ladder)

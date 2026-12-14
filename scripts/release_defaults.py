@@ -1,6 +1,7 @@
 import os
 
 DEFAULTS = {
+    "SN56_BATCH_STEP_DOWN": "1",   # 64+ rows at 0.90 of peak -> the 0.85 rung if it keeps >= 32 rows (12/07 R1)
     "SN56_LARGE_NO_REPAIR": "0",   # 1: no pruned-weight repair boost for instruct models >= 4B params
     "SN56_LARGE_NO_RMS": "0",      # 1: no RMS-loss soup members for instruct models >= 4B params
     "SN56_RESTORE_SCALING": "1",

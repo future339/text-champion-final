@@ -196,3 +196,19 @@ def test_large_model_switches(monkeypatch):
     import release_defaults
     assert rwl.large_model_off("SN56_LARGE_NO_REPAIR") == (release_defaults.DEFAULTS["SN56_LARGE_NO_REPAIR"] == "1")
     importlib.reload(rwl)
+
+
+def _ladder(peak, fracs, secs=0.4):
+    return [{"micro": m, "accum": 1, "fits": True, "secs": secs, "tok_s": peak * f} for m, f in fracs]
+
+
+def test_batch_step_down_only_moves_64_plus(monkeypatch):
+    import batch_policy as bp
+    kw = dict(world_size=1, n_rows=22408, row_tokens=467.0, total_secs=5400.0, epochs_plan=3.0)
+    r1 = _ladder(74510, [(8, 0.5), (16, 0.7), (32, 0.8818), (64, 1.0), (128, 0.99)])     # 12/07 R1 on H100 SXM
+    r2 = _ladder(42920, [(8, 0.45), (16, 0.8333), (32, 1.0), (64, 0.98)])                 # 12/07 R2: best as is
+    a15 = _ladder(44370, [(4, 0.64), (8, 0.8689), (16, 1.0), (32, 0.99)])                # a15b846a: best as is
+    for on, want in (("1", (32, 32, 16)), ("0", (64, 32, 16))):
+        monkeypatch.setenv("SN56_BATCH_STEP_DOWN", on)
+        got = tuple(bp.plan_v3(t, ladder=t, **kw).micro for t in (r1, r2, a15))
+        assert got == want, (on, got)
