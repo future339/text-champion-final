@@ -43,7 +43,7 @@ import replica_soup
 import lfm2_posid_conv
 import ssm_kernels
 from granite_flce import enable_granite_flce, wants_granite_flce
-from row_weighted_loss import RowWeightedTrainer, row_weight_alpha, set_model_params, row_loss_cap, cap_for_record, make_probe_loss_fn
+from row_weighted_loss import RowWeightedTrainer, row_weight_alpha, set_model_params, large_model_off, row_loss_cap, cap_for_record, make_probe_loss_fn
 import batch_policy
 import big_data
 import big_batch
@@ -1000,7 +1000,10 @@ def main():
     if _tb is not None:
         _trainer_cls = token_budget.with_token_budget(_trainer_cls)
     _trainer_cls = gc_tools.with_gc_oom_guard(_trainer_cls)
-    _trainer_cls = repair_tools.with_repair_boost(_trainer_cls)
+    if large_model_off("SN56_LARGE_NO_REPAIR"):
+        log_info("[sn56][repair] off for a large instruct model (SN56_LARGE_NO_REPAIR=1)")
+    else:
+        _trainer_cls = repair_tools.with_repair_boost(_trainer_cls)
     _trainer_cls = bw_tools.with_batch_warmup(_trainer_cls)
     _trainer_cls = rehearsal.with_rehearsal(_trainer_cls)
     log_info(f"[sn56][rowloss] objetivo={'por linha' if _use_row_loss else 'padrão'} alpha={_row_alpha} cap={_row_cap}")

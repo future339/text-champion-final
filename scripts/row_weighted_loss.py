@@ -47,6 +47,18 @@ def set_model_params(n) -> None:
         log_info(f"[sn56][rowloss] modelo {int(n) / 1e9:.2f}B params -> alpha padrão {size_default_alpha()}")
 
 
+def is_large_model() -> bool:
+    """True only once the instruct loader recorded a model at or above LARGE_MODEL_PARAMS (never for DPO/GRPO)."""
+    n = _MODEL_PARAMS["n"]
+    return n is not None and n >= LARGE_MODEL_PARAMS
+
+
+def large_model_off(env: str) -> bool:
+    """A large-model switch: env "1" turns the named stage off for instruct models >= LARGE_MODEL_PARAMS."""
+    import release_defaults
+    return is_large_model() and release_defaults.raw(env).strip().lower() in ("1", "true", "yes", "on")
+
+
 def size_default_alpha() -> float:
     n = _MODEL_PARAMS["n"]
     return LARGE_MODEL_ALPHA if (n is not None and n >= LARGE_MODEL_PARAMS) else DEFAULT_ALPHA

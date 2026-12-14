@@ -3516,7 +3516,8 @@ def _run(out: Outcome, *, ckpt_avg, trainer, training_args, train_request, facts
             import row_weighted_loss as _rwl
             _rms_member = bool(((cand.kind == T_SEED and int(cand.seed) % 2 == 1)
                                 or (cand.kind == bm.T_BRANCH and bm.is_rms(int(cand.seed))))
-                               and _env_flag("SN56_MEMBER_RMS", "1"))
+                               and _env_flag("SN56_MEMBER_RMS", "1")
+                               and not _rwl.large_model_off("SN56_LARGE_NO_RMS"))
             log(f"[sn56][membro-rms] {cand.kind}#{cand.seed}: perda {'RMS L^0.25' if _rms_member else 'média L^0.5'}")
             with member_guard.short_collective_timeout(_ct_secs, _ddp_timeout,
                                                        f"member:{cand.kind}"):

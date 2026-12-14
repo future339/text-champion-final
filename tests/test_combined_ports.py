@@ -176,3 +176,22 @@ def test_row_alpha_by_model_size(monkeypatch):
     finally:
         os.environ.pop(rwl.ENV_ALPHA, None)
     importlib.reload(rwl)
+
+
+def test_large_model_switches(monkeypatch):
+    import importlib, os
+    if "utility" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "utility", types.SimpleNamespace(log_info=lambda *a, **k: None))
+    import row_weighted_loss as rwl
+    importlib.reload(rwl)
+    monkeypatch.setenv("SN56_LARGE_NO_REPAIR", "1")
+    assert not rwl.large_model_off("SN56_LARGE_NO_REPAIR")      # size unknown (DPO/GRPO never set it)
+    rwl.set_model_params(1_100_000_000)
+    assert not rwl.large_model_off("SN56_LARGE_NO_REPAIR")      # small model: untouched
+    importlib.reload(rwl)
+    rwl.set_model_params(7_240_000_000)
+    assert rwl.large_model_off("SN56_LARGE_NO_REPAIR")
+    monkeypatch.delenv("SN56_LARGE_NO_REPAIR")
+    import release_defaults
+    assert rwl.large_model_off("SN56_LARGE_NO_REPAIR") == (release_defaults.DEFAULTS["SN56_LARGE_NO_REPAIR"] == "1")
+    importlib.reload(rwl)
