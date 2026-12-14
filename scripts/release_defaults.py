@@ -3,6 +3,7 @@ import os
 DEFAULTS = {
     "SN56_BATCH_STEP_DOWN": "1",   # 64+ rows at 0.90 of peak -> the 0.85 rung if it keeps >= 32 rows: 12/07 R1 1.41375 -> 1.40481
     "SN56_LARGE_NO_REPAIR": "1",   # no pruned-weight repair boost for instruct models >= 4B params: 12/07 R3 Hermes-7B 1.61949 -> 1.61714
+    "SN56_LARGE_DIV_REPEAT": "0",  # 1: keep repeating div_batch members on 2-GPU instruct models >= 4B params
     "SN56_LARGE_NO_RMS": "0",      # 1: no RMS-loss soup members for instruct models >= 4B params
     "SN56_RESTORE_SCALING": "1",
     "SN56_DEPTH_FIRST": "1",

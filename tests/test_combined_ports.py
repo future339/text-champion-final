@@ -212,3 +212,18 @@ def test_batch_step_down_only_moves_64_plus(monkeypatch):
         monkeypatch.setenv("SN56_BATCH_STEP_DOWN", on)
         got = tuple(bp.plan_v3(t, ladder=t, **kw).micro for t in (r1, r2, a15))
         assert got == want, (on, got)
+
+
+def test_large_div_repeat_only_for_large_instruct(monkeypatch):
+    import importlib
+    if "utility" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "utility", types.SimpleNamespace(log_info=lambda *a, **k: None))
+    import row_weighted_loss as rwl
+    importlib.reload(rwl)
+    monkeypatch.setenv("SN56_LARGE_DIV_REPEAT", "1")
+    assert not rwl.large_model_off("SN56_LARGE_DIV_REPEAT")     # DPO/GRPO: size never recorded
+    rwl.set_model_params(7_240_000_000)
+    assert rwl.large_model_off("SN56_LARGE_DIV_REPEAT")
+    monkeypatch.setenv("SN56_LARGE_DIV_REPEAT", "0")
+    assert not rwl.large_model_off("SN56_LARGE_DIV_REPEAT")
+    importlib.reload(rwl)

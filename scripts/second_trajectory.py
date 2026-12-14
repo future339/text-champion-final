@@ -159,8 +159,13 @@ class MemberPhaseSwitches(BaseModel):
 def member_phase_switches(world: Optional[int] = None) -> MemberPhaseSwitches:
     g = sb.multi_gpu_guard(_dist_world() if world is None else world)
     if g.on:
+        # 12/07 R3 (Hermes-7B, 2xH100): after the plateau the guard ran two diversity members and left ~25 min of the
+        # hour unused. SN56_LARGE_DIV_REPEAT=1 repeats t_div_batch for instruct models >= 4B params only (each launch
+        # still passes the shared deadline check); DPO/GRPO never record a model size, so they keep div_repeat=False.
+        import row_weighted_loss as _rwl
         return MemberPhaseSwitches(guard=True, guard_reason=g.reason, world=g.world,
-                                   spare_budget=False, div_lr=True, div_repeat=False,
+                                   spare_budget=False, div_lr=True,
+                                   div_repeat=bool(_rwl.large_model_off("SN56_LARGE_DIV_REPEAT")),
                                    price_measured=False, devfit_untrained=False)
     return MemberPhaseSwitches(guard=False, guard_reason=g.reason, world=g.world,
                                spare_budget=bool(_SB), div_lr=bool(_DIV_LR_ON),
