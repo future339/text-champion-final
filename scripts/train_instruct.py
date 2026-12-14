@@ -43,7 +43,7 @@ import replica_soup
 import lfm2_posid_conv
 import ssm_kernels
 from granite_flce import enable_granite_flce, wants_granite_flce
-from row_weighted_loss import RowWeightedTrainer, row_weight_alpha, row_loss_cap, cap_for_record, make_probe_loss_fn
+from row_weighted_loss import RowWeightedTrainer, row_weight_alpha, set_model_params, row_loss_cap, cap_for_record, make_probe_loss_fn
 import batch_policy
 import big_data
 import big_batch
@@ -162,6 +162,21 @@ def _is_attn_incompatibility(exc: Exception) -> bool:
     return any(m in str(exc).lower() for m in ATTN_ERROR_MARKERS)
 
 
+def _base_param_count(model) -> int:
+    """Full parameter count of the loaded base model: ZeRO-3 shards report ds_numel, 4-bit tensors pack two per byte."""
+    n = 0
+    try:
+        for p in model.parameters():
+            k = int(getattr(p, "ds_numel", 0) or p.numel())
+            if getattr(p, "quant_state", None) is not None:
+                k *= 2
+            n += k
+    except Exception as exc:
+        log_info(f"[sn56][rowloss] contagem de params falhou: {str(exc)[:120]}")
+        return 0
+    return n
+
+
 def load_with_attn_fallback(model_class, model_path: str, preferred: str, **kwargs):
     
     ladder = [preferred] + [a for a in ("sdpa", "eager") if a != preferred]
@@ -172,8 +187,7 @@ def load_with_attn_fallback(model_class, model_path: str, preferred: str, **kwar
                 model_path, attn_implementation=attn, **kwargs)
             if attn != preferred:
                 log_info(f"attn fallback: {preferred} -> {attn}")
-            else:
-                pass
+            set_model_params(_base_param_count(model))
             return model
         except Exception as exc:
             if not _is_attn_incompatibility(exc):

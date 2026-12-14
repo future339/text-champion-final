@@ -153,3 +153,26 @@ def test_kl_dev_metric_is_the_scorers(tmp_path, monkeypatch):
         k = (la.exp() * (la - lb)).sum(-1)[r["labels"] != -100]
         kl, n = kl + k.sum().item(), n + k.numel()
     assert got["eval_loss"] == pytest.approx(sum(ce) / 3 + 0.7 * kl / n, rel=1e-4)
+
+
+def test_row_alpha_by_model_size(monkeypatch):
+    import importlib, os
+    if "utility" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "utility", types.SimpleNamespace(log_info=lambda *a, **k: None))
+    import row_weighted_loss as rwl
+    importlib.reload(rwl)
+    os.environ.pop(rwl.ENV_ALPHA, None)
+    assert rwl.row_weight_alpha() == 1.0          # size unknown -> small-model default
+    rwl.set_model_params(1_540_000_000)           # Qwen2.5-1.5B
+    assert rwl.row_weight_alpha() == 1.0
+    rwl.set_model_params(7_240_000_000)           # first load wins
+    assert rwl.row_weight_alpha() == 1.0
+    importlib.reload(rwl)
+    rwl.set_model_params(7_240_000_000)           # Hermes-2-Pro-Mistral-7B
+    assert rwl.row_weight_alpha() == 0.25
+    os.environ[rwl.ENV_ALPHA] = "0.5"
+    try:
+        assert rwl.row_weight_alpha() == 0.5      # env still overrides
+    finally:
+        os.environ.pop(rwl.ENV_ALPHA, None)
+    importlib.reload(rwl)

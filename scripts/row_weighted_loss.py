@@ -18,6 +18,12 @@ ENV_CHUNK = "SN56_ROW_LOSS_CHUNK"
 # Instruct/chat only (RowWeightedTrainer, train_instruct). Replayed on H100 SXM against the real evaluator:
 # 5b874521 (12/07 R2) 0.25 -> 1.26642, 0.5 -> 1.26165, 1.0 -> 1.26130; a15b846a 0.25 -> 0.58193, 1.0 -> 0.57457.
 DEFAULT_ALPHA = 1.0
+# Same replays, 12/07 R3 (Hermes-2-Pro-Mistral-7B, 2xH100): 0.25 -> 1.61987, 1.0 -> 1.62135. Models at or above
+# LARGE_MODEL_PARAMS keep v3's 0.25; set once from the loaded instruct model (set_model_params). SN56_ROW_WEIGHT_ALPHA
+# still overrides both.
+LARGE_MODEL_PARAMS = 4.0e9
+LARGE_MODEL_ALPHA = 0.25
+_MODEL_PARAMS = {"n": None}
 LEN_POW = 0.5  # row weight = answer_len ** LEN_POW (1 = every token, 0 = every row)
 # In-budget ensemble: while MEMBER_RMS["on"] is set (some soup members only, see second_trajectory) the row term is
 # the RMS of the answer's token losses with weight answer_len ** RMS_POW, as candidate A. Main run, dev-pass and every
@@ -34,8 +40,21 @@ MODE_HIDDEN = "hidden"
 MODE_LOGITS = "logits"
 
 
-def row_weight_alpha(default: float = DEFAULT_ALPHA) -> float:
-    
+def set_model_params(n) -> None:
+    """Record the instruct model's parameter count once (first load wins; members reload the same model)."""
+    if _MODEL_PARAMS["n"] is None and n:
+        _MODEL_PARAMS["n"] = int(n)
+        log_info(f"[sn56][rowloss] modelo {int(n) / 1e9:.2f}B params -> alpha padrão {size_default_alpha()}")
+
+
+def size_default_alpha() -> float:
+    n = _MODEL_PARAMS["n"]
+    return LARGE_MODEL_ALPHA if (n is not None and n >= LARGE_MODEL_PARAMS) else DEFAULT_ALPHA
+
+
+def row_weight_alpha(default: Optional[float] = None) -> float:
+    if default is None:
+        default = size_default_alpha()
     raw = os.environ.get(ENV_ALPHA)
     if raw is None or raw.strip() == "":
         return float(default)
